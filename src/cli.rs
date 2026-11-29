@@ -148,6 +148,11 @@ pub struct Cli {
     )]
     pub http_daemon: bool,
 
+    /// Opt in to binding the HTTP daemon externally (0.0.0.0) instead of 127.0.0.1 loopback.
+    /// Can also be enabled via `daemon.allow_external = true` in `~/.st/config.toml` or `ST_ALLOW_EXTERNAL=1`.
+    #[arg(long, env = "ST_ALLOW_EXTERNAL", help_heading = "Interactive Modes")]
+    pub allow_external: bool,
+
     /// Run the Smart-Tree Sovereign Ollama-with-Context Emulator on 127.0.0.1:11434
     /// (emulates Ollama HTTP API + OpenAI /v1 with MEM|8 wave context, 4gaia PQM, g8t.is capsules & AlexiAI)
     #[arg(

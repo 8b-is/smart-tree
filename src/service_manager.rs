@@ -92,6 +92,86 @@ fn is_elevated() -> bool {
     }
 }
 
+/// Static AppleScript wrapper: receives executable path and args via `argv` and
+/// applies `quoted form of` to each argument — zero string interpolation into script source.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_OSASCRIPT_ELEVATE: &str = "\
+on run argv\n\
+    set cmd to \"\"\n\
+    repeat with arg in argv\n\
+        if cmd is not \"\" then set cmd to cmd & \" \"\n\
+        set cmd to cmd & quoted form of (arg as text)\n\
+    end repeat\n\
+    do shell script cmd with administrator privileges\n\
+end run";
+
+/// Static PowerShell wrapper: reads executable path and args from environment variables
+/// — zero string interpolation into PowerShell source.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WINDOWS_POWERSHELL_ELEVATE: &str = "\
+$a = @(); \
+for ($i = 0; $i -lt [int]$env:ST_ELEVATE_ARGC; $i++) { \
+    $a += [Environment]::GetEnvironmentVariable(\"ST_ELEVATE_ARG_$i\") \
+}; \
+if ($a.Count -gt 0) { \
+    Start-Process -FilePath $env:ST_ELEVATE_EXE -ArgumentList $a -Verb RunAs -Wait \
+} else { \
+    Start-Process -FilePath $env:ST_ELEVATE_EXE -Verb RunAs -Wait \
+}";
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+fn validate_elevation_inputs(exe: &Path, args: &[&str]) -> Result<()> {
+    let exe_str = exe.to_string_lossy();
+    anyhow::ensure!(
+        !exe_str.is_empty() && !exe_str.chars().any(|c| matches!(c, '\0' | '\r' | '\n')),
+        "Executable path contains disallowed control characters"
+    );
+    for arg in args {
+        anyhow::ensure!(
+            !arg.chars().any(|c| matches!(c, '\0' | '\r' | '\n')),
+            "Elevation argument contains disallowed control characters"
+        );
+    }
+    Ok(())
+}
+
+/// Build an injection-safe macOS `osascript` elevation command passing `exe` and `args`
+/// as `argv` items (never interpolated into AppleScript source).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn build_macos_osascript_command(exe: &Path, args: &[&str]) -> Result<Command> {
+    validate_elevation_inputs(exe, args)?;
+    let mut cmd = Command::new("osascript");
+    cmd.arg("-e")
+        .arg(MACOS_OSASCRIPT_ELEVATE)
+        .arg("--")
+        .arg(exe)
+        .args(args);
+    Ok(cmd)
+}
+
+/// Build an injection-safe Windows `powershell` elevation command passing `exe` and `args`
+/// via environment variables to a static script (never interpolated into PowerShell source).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn build_windows_powershell_command(exe: &Path, args: &[&str]) -> Result<Command> {
+    validate_elevation_inputs(exe, args)?;
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        WINDOWS_POWERSHELL_ELEVATE,
+    ]);
+    cmd.env("ST_ELEVATE_EXE", exe);
+    cmd.env("ST_ELEVATE_ARGC", args.len().to_string());
+    for (idx, arg) in args.iter().enumerate() {
+        cmd.env(format!("ST_ELEVATE_ARG_{idx}"), arg);
+    }
+    Ok(cmd)
+}
+
 /// Re-execute the current command with elevated privileges.
 /// Returns Ok(true) if we re-launched (caller should exit), Ok(false) if already elevated.
 fn escalate_privileges(args: &[&str]) -> Result<bool> {
@@ -145,17 +225,8 @@ fn escalate_privileges(args: &[&str]) -> Result<bool> {
                 anyhow::bail!("Elevated command failed");
             }
         } else {
-            // Use osascript for GUI prompt
-            let args_str = std::iter::once(exe.to_string_lossy().to_string())
-                .chain(args.iter().map(|a| a.to_string()))
-                .collect::<Vec<_>>()
-                .join("' '");
-            let script = format!(
-                "do shell script \"'{}' \" with administrator privileges",
-                args_str
-            );
-            let mut cmd = Command::new("osascript");
-            cmd.args(["-e", &script]);
+            // Use osascript with `on run argv` + `quoted form of` (zero string interpolation)
+            let cmd = build_macos_osascript_command(&exe, args)?;
             let status = run_elevated(cmd)?;
             if !status.success() {
                 anyhow::bail!("Elevated command failed");
@@ -166,16 +237,9 @@ fn escalate_privileges(args: &[&str]) -> Result<bool> {
 
     #[cfg(target_os = "windows")]
     {
-        // Use PowerShell Start-Process -Verb RunAs for UAC prompt
-        let args_joined = args.join(" ");
-        let ps_cmd = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait",
-            exe.display(),
-            args_joined
-        );
+        // Use PowerShell Start-Process -Verb RunAs with env-bound arguments (zero string interpolation)
         println!("Requesting administrator permission...");
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-Command", &ps_cmd]);
+        let cmd = build_windows_powershell_command(&exe, args)?;
         let status = run_elevated(cmd)?;
         if !status.success() {
             anyhow::bail!("Elevated command failed");
@@ -1828,5 +1892,69 @@ mod tests {
             second = replace_st_path_tokens(&second, s, canonical);
         }
         assert_eq!(out, second);
+    }
+
+    #[test]
+    fn escalate_privileges_builders_prevent_applescript_and_powershell_injection() {
+        let hostile_exe = Path::new("/tmp/foo'$(id)'\"; rm -rf /; /st");
+        let hostile_args = ["service", "install'; calc.exe; '"];
+
+        // macOS osascript builder: script is strictly static (`on run argv` + `quoted form of`),
+        // hostile exe and args are passed as separate OS argv parameters after `--`.
+        let mac_cmd = build_macos_osascript_command(hostile_exe, &hostile_args).unwrap();
+        let mac_argv: Vec<String> = mac_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(mac_cmd.get_program(), "osascript");
+        assert_eq!(mac_argv[0], "-e");
+        assert_eq!(mac_argv[1], MACOS_OSASCRIPT_ELEVATE);
+        assert!(!mac_argv[1].contains("rm -rf"));
+        assert!(!mac_argv[1].contains("calc.exe"));
+        assert_eq!(mac_argv[2], "--");
+        assert_eq!(mac_argv[3], hostile_exe.to_string_lossy());
+        assert_eq!(mac_argv[4], "service");
+        assert_eq!(mac_argv[5], hostile_args[1]);
+
+        // Windows PowerShell builder: `-Command` payload is strictly static,
+        // hostile exe and args are bound via environment variables (zero string interpolation).
+        let win_cmd = build_windows_powershell_command(hostile_exe, &hostile_args).unwrap();
+        let win_argv: Vec<String> = win_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(win_cmd.get_program(), "powershell");
+        assert_eq!(win_argv[0], "-NoProfile");
+        assert_eq!(win_argv[1], "-NonInteractive");
+        assert_eq!(win_argv[2], "-Command");
+        assert_eq!(win_argv[3], WINDOWS_POWERSHELL_ELEVATE);
+        assert!(!win_argv[3].contains("rm -rf"));
+        assert!(!win_argv[3].contains("calc.exe"));
+
+        let envs: std::collections::HashMap<String, String> = win_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("ST_ELEVATE_EXE").map(String::as_str),
+            Some(hostile_exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(envs.get("ST_ELEVATE_ARGC").map(String::as_str), Some("2"));
+        assert_eq!(
+            envs.get("ST_ELEVATE_ARG_1").map(String::as_str),
+            Some(hostile_args[1])
+        );
+
+        // Control characters (CR/LF/NUL) are rejected outright.
+        assert!(build_macos_osascript_command(Path::new("/tmp/st\nid"), &["service"]).is_err());
+        assert!(
+            build_windows_powershell_command(Path::new("C:\\st.exe"), &["service\r\ncalc"])
+                .is_err()
+        );
     }
 }

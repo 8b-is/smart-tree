@@ -563,7 +563,8 @@ impl Default for ModelConfig {
 pub struct DaemonConfig {
     pub port: u16,
     pub auto_start: bool,
-    /// Allow external connections (not just localhost)
+    /// Allow external connections (default: false; binds 127.0.0.1 loopback only)
+    #[serde(default)]
     pub allow_external: bool,
 }
 
@@ -572,7 +573,7 @@ impl Default for DaemonConfig {
         Self {
             port: 28428,
             auto_start: false,
-            allow_external: true,
+            allow_external: false,
         }
     }
 }

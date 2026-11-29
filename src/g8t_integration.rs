@@ -4968,6 +4968,18 @@ fn resolve_capsela_pipeline(
     )
 }
 
+/// Returns `true` only when explicit opt-in `ST_ALLOW_CAPSELA_CUSTOM_SOURCE=1` (or `true`)
+/// is configured in the environment. Arbitrary custom source compilation/execution is disabled
+/// by default to prevent unauthenticated compile-and-execute RCE.
+pub fn is_capsela_custom_source_enabled() -> bool {
+    std::env::var("ST_ALLOW_CAPSELA_CUSTOM_SOURCE")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
 /// Synthesize a 100% freestanding `#![no_std] #![no_main]` Rust + inline `core::arch::global_asm!` / `asm!`
 /// complete executable program that snaps the given `(u64)->u64` capsules into a zero-libc Linux ELF64 binary.
 pub fn build_and_run_capsela_asm_executable(
@@ -4977,8 +4989,25 @@ pub fn build_and_run_capsela_asm_executable(
     cli_seed_arg: &str,
     partner: &str,
 ) -> Result<CapselaAsmExecutableReceipt> {
+    if custom_source.is_some_and(|s| !s.trim().is_empty()) && !is_capsela_custom_source_enabled() {
+        anyhow::bail!(
+            "Arbitrary custom_source compilation/execution is disabled by default; set ST_ALLOW_CAPSELA_CUSTOM_SOURCE=1 to opt in"
+        );
+    }
+
     let (program_name, description, stages) =
         resolve_capsela_pipeline(program_or_query, explicit_capsules, custom_source);
+
+    anyhow::ensure!(
+        !program_name.is_empty()
+            && program_name != "."
+            && program_name != ".."
+            && !program_name.contains('/')
+            && !program_name.contains('\\')
+            && !program_name.contains('\0'),
+        "Invalid Capsela program name '{}'",
+        program_name
+    );
 
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let bin_dir = home.join(".st").join("capsela_bin");

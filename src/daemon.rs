@@ -156,17 +156,198 @@ pub fn load_all_tokens() -> Vec<String> {
     tokens
 }
 
-/// Constant-time token comparison using SHA-256 digests so remote probes
-/// cannot infer token prefixes via response-time side channels (FR-ST-01).
-fn ct_token_matches(expected: &str, provided: &str) -> bool {
+/// Constant-time token comparison over fixed 32-byte SHA-256 digests so remote probes
+/// cannot infer token prefixes or lengths via timing side channels (FR-ST-01).
+pub(crate) fn ct_token_matches(expected: &str, provided: &str) -> bool {
     use sha2::{Digest, Sha256};
+    if expected.is_empty() || provided.is_empty() {
+        return false;
+    }
     let ha = Sha256::digest(expected.as_bytes());
     let hb = Sha256::digest(provided.as_bytes());
     let mut diff = 0u8;
-    for (x, y) in ha.iter().zip(hb.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0 && expected.len() == provided.len()
+    std::hint::black_box(diff) == 0
+}
+
+/// Split a `Host` / authority string (`host`, `host:port`, `[::1]`, `[::1]:port`)
+/// into its unbracketed host string, validating optional port syntax and rejecting
+/// whitespace, slashes, userinfo (`@`), or malformed brackets.
+fn parse_host_authority(raw: &str) -> Option<&str> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
+        })
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let addr = &rest[..close];
+        let tail = &rest[close + 1..];
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            port_str.parse::<u16>().ok()?;
+        }
+        return Some(addr);
+    }
+    if let Some((host, port_str)) = raw.split_once(':') {
+        // Reject unbracketed IPv6 or extra colons
+        if port_str.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        port_str.parse::<u16>().ok()?;
+        if host.is_empty() {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(raw)
+}
+
+/// Strict loopback `Host` header allowlist against DNS rebinding.
+/// Accepts ONLY `localhost`, `127.0.0.0/8` IPv4 loopback literals, and `[::1]`
+/// (with an optional valid `u16` port).
+pub fn is_loopback_host(host: &str) -> bool {
+    let Some(h) = parse_host_authority(host) else {
+        return false;
+    };
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.starts_with('[') {
+        return h
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| v6.is_loopback());
+    }
+    h.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| v4.is_loopback())
+}
+
+/// Strict loopback `Origin` header allowlist (`http://` or `https://` + loopback host[:port]).
+/// Rejects `null`, non-HTTP(S) schemes, paths/queries, and all non-loopback hosts.
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_loopback_host(rest)
+}
+
+/// Trusted LAN `Host` allowlist used only when `allow_external == true` for internal LAN peers:
+/// accepts loopback hosts, trusted RFC1918/link-local/Tailscale IP literals, and `.local` mDNS names.
+pub fn is_trusted_lan_host(host: &str) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let Some(h) = parse_host_authority(host) else {
+        return false;
+    };
+    if host.starts_with('[') {
+        return h
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| is_trusted_internal_lan_ip(std::net::IpAddr::V6(v6)));
+    }
+    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
+        return is_trusted_internal_lan_ip(std::net::IpAddr::V4(v4));
+    }
+    let lower = h.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".local") {
+        return !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    }
+    false
+}
+
+/// Trusted LAN `Origin` allowlist (`http://` or `https://` + trusted LAN host[:port]).
+pub fn is_trusted_lan_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_trusted_lan_host(rest)
+}
+
+fn extract_request_host(req: &Request) -> std::result::Result<Option<&str>, ()> {
+    let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
+    if let Some(first) = hosts.next() {
+        if hosts.next().is_some() {
+            return Err(());
+        }
+        return first.to_str().map(Some).map_err(|_| ());
+    }
+    Ok(req.uri().authority().map(|a| a.as_str()))
+}
+
+fn check_host_and_origin(
+    req: &Request,
+    allow_lan: bool,
+) -> std::result::Result<(), (StatusCode, &'static str)> {
+    let host_ok = |h: &str| {
+        if allow_lan {
+            is_trusted_lan_host(h)
+        } else {
+            is_loopback_host(h)
+        }
+    };
+    let origin_ok = |o: &str| {
+        if allow_lan {
+            is_trusted_lan_origin(o)
+        } else {
+            is_loopback_origin(o)
+        }
+    };
+
+    match extract_request_host(req) {
+        Ok(Some(host)) if host_ok(host) => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Forbidden Host header (DNS rebinding protection)",
+            ));
+        }
+    }
+
+    let mut origins = req.headers().get_all(axum::http::header::ORIGIN).iter();
+    if let Some(first) = origins.next() {
+        if origins.next().is_some() {
+            return Err((StatusCode::FORBIDDEN, "Multiple Origin headers rejected"));
+        }
+        let Ok(origin) = first.to_str() else {
+            return Err((StatusCode::FORBIDDEN, "Invalid Origin header"));
+        };
+        if !origin_ok(origin) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Forbidden Origin header (DNS rebinding protection)",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn has_query_token_param(req: &Request) -> bool {
+    req.uri().query().is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.starts_with("token=") || pair == "token")
+    })
 }
 
 /// Shared state for the daemon auth middleware.
@@ -264,14 +445,17 @@ pub fn is_trusted_internal_lan_ip(ip: std::net::IpAddr) -> bool {
 }
 
 /// Auth middleware: validates Bearer token for HTTPS port 28443 (always) and for
-/// untrusted public WAN origins on HTTP port 28428.
+/// untrusted public WAN origins on HTTP port 28428, and enforces strict loopback
+/// `Host`/`Origin` validation against DNS rebinding on loopback requests.
 ///
 /// - On port 28443 (`require_token_always == true`), ONLY `/health` and
 ///   `/quantssl/ca.crt` are public; EVERY other route requires a valid Bearer
-///   token (`Authorization: Bearer <token>`, `?token=<token>`, or
-///   `Cookie: st_daemon_token=<token>`), regardless of peer IP.
+///   token (`Authorization: Bearer <token>` or `Cookie: st_daemon_token=<token>`),
+///   regardless of peer IP. Query-string `?token=` credentials are always rejected.
 /// - On port 28428 (`require_token_always == false`), `/health` and `/quantssl/*`
-///   are public; localhost and internal safe LAN peers are trusted without a token,
+///   are public; when `allow_external == false` (default), strict loopback `Host`
+///   and `Origin` allowlists are enforced against DNS rebinding. When `allow_external`
+///   is opted in, trusted LAN peers must still satisfy trusted `Host`/`Origin` checks
 ///   while public WAN connections require a valid Bearer token.
 async fn auth_middleware(
     State(state): State<AuthState>,
@@ -287,16 +471,21 @@ async fn auth_middleware(
     }
 
     if !state.require_token_always {
-        // Localhost-only bind: loopback is trusted by definition.
+        // Localhost-only bind (default): enforce strict loopback Host/Origin allowlist
+        // to block browser DNS rebinding attacks against 127.0.0.1.
         if !state.allow_external {
+            if let Err(err) = check_host_and_origin(&req, false) {
+                return err.into_response();
+            }
             return next.run(req).await;
         }
 
         // Check if peer IP from ConnectInfo is loopback or internal safe LAN
-        let peer_is_lan = req
+        let peer_ip = req
             .extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|ci| is_trusted_internal_lan_ip(ci.0.ip()));
+            .map(|ci| ci.0.ip());
+        let peer_is_lan = peer_ip.map(is_trusted_internal_lan_ip);
 
         let forwarded_untrusted = req
             .headers()
@@ -307,8 +496,21 @@ async fn auth_middleware(
             .is_some_and(|ip| !is_trusted_internal_lan_ip(ip));
 
         if !forwarded_untrusted && peer_is_lan == Some(true) {
+            // Even when bound externally, guard loopback/LAN unauthenticated access
+            // against DNS rebinding from untrusted public Host/Origin headers.
+            let allow_lan_host = peer_ip.is_some_and(|ip| !ip.is_loopback());
+            if let Err(err) = check_host_and_origin(&req, allow_lan_host) {
+                return err.into_response();
+            }
             return next.run(req).await;
         }
+    }
+
+    // Reject query-string `?token=` credential leaks unconditionally.
+    if has_query_token_param(&req) {
+        return unauthorized_response(
+            "Query-string tokens are not accepted; use the Authorization: Bearer header",
+        );
     }
 
     // 1. Check `Authorization: Bearer <token>` header (constant-time SHA-256 comparison).
@@ -318,7 +520,7 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(provided) = header.strip_prefix("Bearer ") {
-            return if state.matches_any(provided) {
+            return if state.matches_any(provided.trim()) {
                 next.run(req).await
             } else {
                 unauthorized_response("Invalid token")
@@ -326,34 +528,7 @@ async fn auth_middleware(
         }
     }
 
-    // 2. Check `?token=<token>` query parameter for browser convenience; when valid,
-    //    set an HttpOnly SameSite=Strict cookie so subsequent page loads/links work.
-    if let Some(q) = req.uri().query() {
-        for pair in q.split('&') {
-            if let Some(provided) = pair.strip_prefix("token=") {
-                let provided = provided.to_string();
-                if state.matches_any(&provided) {
-                    let mut resp = next.run(req).await;
-                    let secure = if state.require_token_always {
-                        "; Secure"
-                    } else {
-                        ""
-                    };
-                    if let Ok(cookie_val) = axum::http::HeaderValue::from_str(&format!(
-                        "st_daemon_token={provided}; Path=/; HttpOnly; SameSite=Strict{secure}"
-                    )) {
-                        resp.headers_mut()
-                            .append(axum::http::header::SET_COOKIE, cookie_val);
-                    }
-                    return resp;
-                } else {
-                    return unauthorized_response("Invalid token");
-                }
-            }
-        }
-    }
-
-    // 3. Check `Cookie: st_daemon_token=<token>` (set after browser `?token=` sign-in).
+    // 2. Check `Cookie: st_daemon_token=<token>` (constant-time SHA-256 comparison).
     if let Some(cookie_tok) = extract_daemon_token_cookie(req.headers()) {
         if state.matches_any(&cookie_tok) {
             return next.run(req).await;
@@ -375,7 +550,7 @@ pub struct DaemonConfig {
     pub orchestrator_url: Option<String>,
     /// Enable credit tracking
     pub enable_credits: bool,
-    /// Allow connections from external/LAN hosts (default: true, public internally on LAN)
+    /// Allow connections from external/LAN hosts (default: false; binds 127.0.0.1 loopback only)
     pub allow_external: bool,
 }
 
@@ -386,7 +561,7 @@ impl Default for DaemonConfig {
             watch_paths: vec![],
             orchestrator_url: Some("wss://gpu.foken.ai/api/credits".to_string()),
             enable_credits: true,
-            allow_external: true,
+            allow_external: false,
         }
     }
 }
@@ -927,8 +1102,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     println!("  - Collab:       /collab/ws (Hot Tub Mode!) 🛁");
     println!("  - Hot Watcher:  /watch (MEM8 real-time intelligence) 🔥");
     println!("  - Security:     /security/* (integrity scan, hash memory, cert audit) 🛡️");
+    let udp_bind_host = if config.allow_external {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
     println!(
-        "  - MemNet UDP:   0.0.0.0:{} (NodePing/NodePong & Wave Q&A Offload) 🧭",
+        "  - MemNet UDP:   {}:{} (NodePing/NodePong & Wave Q&A Offload) 🧭",
+        udp_bind_host,
         crate::memnet::MEMNET_FS_PORT
     );
     println!("  - WebSocket:    /ws");
@@ -964,11 +1145,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
         None
     };
 
-    // Spawn background MemNet UDP responder on :8423 (best-effort if port available)
-    std::thread::spawn(|| {
+    // Spawn background MemNet UDP responder on :8423 (loopback by default; 0.0.0.0 only with allow_external)
+    let udp_bind_addr = format!("{}:{}", udp_bind_host, crate::memnet::MEMNET_FS_PORT);
+    std::thread::spawn(move || {
         let mut mesh = crate::memnet::MemnetNodeState::load_or_default();
-        let bind_addr = format!("0.0.0.0:{}", crate::memnet::MEMNET_FS_PORT);
-        let _ = mesh.serve_udp_responder(&bind_addr, None);
+        let _ = mesh.serve_udp_responder(&udp_bind_addr, None);
     });
 
     let (maintenance_stop, mut maintenance_rx) = oneshot::channel::<()>();
@@ -1805,8 +1986,9 @@ async fn memnet_share_handler(
             quota_mb,
         )
         .map_err(|e| e.to_string())?;
-        let name = manifest.share_name.clone();
-        state.shared_folders.insert(name, manifest.clone());
+        state
+            .register_local_share(manifest.clone())
+            .map_err(|e| e.to_string())?;
         let _ = state.save();
         if let Ok(raw) = crate::memnet::MemnetPayload::FolderShareAnnounce(manifest.clone())
             .into_raw_packet(vec![0xF1])
@@ -2485,12 +2667,7 @@ async fn welcome_page(
     <p class="custodian">🧹 The Custodian is watching all operations</p>
 
     <script>
-        // Automagic auth for externally-bound daemons: `/?token=<token>` is
-        // stored locally; localhost and internal LAN need no token at all.
-        try {
-            const tk = new URLSearchParams(location.search).get('token');
-            if (tk) localStorage.setItem('st_daemon_token', tk);
-        } catch (e) {}
+        // Auth token is sent via Authorization: Bearer header (never via ?token= URL query).
         const ST_TOKEN = (function () { try { return localStorage.getItem('st_daemon_token') || ''; } catch (e) { return ''; } })();
         const ST_HEADERS = ST_TOKEN ? { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ST_TOKEN } : { 'Content-Type': 'application/json' };
         const messages = document.getElementById('chat-messages');
@@ -3302,8 +3479,9 @@ pub fn ensure_default_lan_shares() -> Result<()> {
                     &endpoint,
                     4096,
                 ) {
-                    state.shared_folders.insert(share_name, manifest);
-                    changed = true;
+                    if state.register_local_share(manifest).is_ok() {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3387,14 +3565,15 @@ async fn spawn_quantssl_https_server(
                     Err(_) => return,
                 };
                 let io = TokioIo::new(tls_stream);
-                let svc = tower::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    let app = app.clone();
-                    async move {
-                        req.extensions_mut()
-                            .insert(axum::extract::ConnectInfo(peer_addr));
-                        app.oneshot(req.map(axum::body::Body::new)).await
-                    }
-                });
+                let svc =
+                    tower::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        async move {
+                            req.extensions_mut()
+                                .insert(axum::extract::ConnectInfo(peer_addr));
+                            app.oneshot(req.map(axum::body::Body::new)).await
+                        }
+                    });
                 let _ = Builder::new(TokioExecutor::new())
                     .serve_connection_with_upgrades(io, TowerToHyperService::new(svc))
                     .await;
@@ -3512,12 +3691,30 @@ async fn quantssl_lan_cert_handler() -> impl IntoResponse {
     }
 }
 
+const MAX_SHARE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn is_sensitive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
         || lower == "daemon.token"
         || lower.ends_with(".key")
+        || lower.ends_with(".pem")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
         || lower == ".git"
@@ -3532,6 +3729,12 @@ async fn lan_shares_portal_handler(
     let port = state.read().await.config.port;
     let qssl = ensure_quantssl_pki(port, 28443).ok();
     let mesh = crate::memnet::MemnetNodeState::load_or_default();
+    let local_shares: std::collections::BTreeMap<_, _> = mesh
+        .shared_folders
+        .iter()
+        .filter(|(_, s)| s.locally_registered)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     let wants_json = params.get("format").is_some_and(|f| f == "json")
         || headers
@@ -3542,27 +3745,31 @@ async fn lan_shares_portal_handler(
     if wants_json {
         return Json(serde_json::json!({
             "quantssl": qssl,
-            "shares": mesh.shared_folders,
+            "shares": local_shares,
         }))
         .into_response();
     }
 
     let mut rows = String::new();
-    for s in mesh.shared_folders.values() {
+    for s in local_shares.values() {
+        let name_esc = escape_html(&s.share_name);
+        let path_esc = escape_html(&s.host_path);
+        let kib_whole = s.total_bytes / 1024;
+        let kib_tenths = ((s.total_bytes % 1024) * 10) / 1024;
+        let freq_whole = s.consciousness_freq_hz / 100;
+        let freq_hundredths = s.consciousness_freq_hz % 100;
         rows.push_str(&format!(
             r#"<tr>
                 <td><a href="/shares/{name}" style="color:#4ecdc4;font-weight:bold;text-decoration:none;">📂 {name}</a></td>
                 <td><code>{path}</code></td>
-                <td>{files} files ({kb:.1} KiB)</td>
-                <td>{freq:.2} Hz</td>
+                <td>{files} files ({kib_whole}.{kib_tenths} KiB)</td>
+                <td>{freq_whole}.{freq_hundredths:02} Hz</td>
                 <td><code>0x{seal:04X}</code> ({spqt:?})</td>
                 <td><a href="/shares/{name}" class="btn">Browse Share</a></td>
             </tr>"#,
-            name = s.share_name,
-            path = s.host_path,
+            name = name_esc,
+            path = path_esc,
             files = s.total_files,
-            kb = (s.total_bytes as f64) / 1024.0,
-            freq = (s.consciousness_freq_hz as f64) / 100.0,
             seal = s.litany_wire.wire_seal16,
             spqt = s.litany_wire.spqt_root,
         ));
@@ -3638,10 +3845,20 @@ async fn serve_lan_share_entry(
     rel_path: &str,
     params: &HashMap<String, String>,
 ) -> axum::response::Response {
+    let mesh = crate::memnet::MemnetNodeState::load_or_default();
+    serve_lan_share_from_state(&mesh, share_name, rel_path, params)
+}
+
+pub(crate) fn serve_lan_share_from_state(
+    mesh: &crate::memnet::MemnetNodeState,
+    share_name: &str,
+    rel_path: &str,
+    params: &HashMap<String, String>,
+) -> axum::response::Response {
     use crate::mem8::regularity::zeno_engine::seal_litany_wire_64b;
     use sha2::{Digest, Sha256};
+    use std::io::Read;
 
-    let mesh = crate::memnet::MemnetNodeState::load_or_default();
     let Some(manifest) = mesh.shared_folders.get(share_name) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3649,6 +3866,15 @@ async fn serve_lan_share_entry(
         )
             .into_response();
     };
+
+    // Never serve shares that were not explicitly registered on this local host.
+    if !manifest.locally_registered {
+        return (
+            StatusCode::FORBIDDEN,
+            "Share is not explicitly locally registered",
+        )
+            .into_response();
+    }
 
     let Ok(root_canon) = std::fs::canonicalize(&manifest.host_path) else {
         return (
@@ -3658,18 +3884,42 @@ async fn serve_lan_share_entry(
             .into_response();
     };
 
+    if !crate::memnet::MemnetNodeState::is_safe_share_root(&root_canon) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Share root path is not permitted by QuantSSL Safe Share policy",
+        )
+            .into_response();
+    }
+
+    if rel_path.contains('\0') {
+        return (StatusCode::FORBIDDEN, "Invalid path").into_response();
+    }
+
     let clean_rel = rel_path.trim_start_matches('/');
     for comp in std::path::Path::new(clean_rel).components() {
-        if let std::path::Component::Normal(os) = comp {
-            if let Some(s) = os.to_str() {
-                if is_sensitive_filename(s) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        "Access to sensitive file blocked by QuantSSL Safe Share policy",
-                    )
-                        .into_response();
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Path traversal outside share root denied",
+                )
+                    .into_response();
+            }
+            std::path::Component::Normal(os) => {
+                if let Some(s) = os.to_str() {
+                    if is_sensitive_filename(s) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "Access to sensitive file blocked by QuantSSL Safe Share policy",
+                        )
+                            .into_response();
+                    }
                 }
             }
+            std::path::Component::CurDir => {}
         }
     }
 
@@ -3682,13 +3932,31 @@ async fn serve_lan_share_entry(
         return (StatusCode::NOT_FOUND, "Path not found in LAN share").into_response();
     };
 
-    // Strict containment check inside the shared folder root
+    // Strict canonical containment check inside the shared folder root (blocks escaping symlinks)
     if !target_canon.starts_with(&root_canon) {
         return (
             StatusCode::FORBIDDEN,
             "Path traversal outside share root denied",
         )
             .into_response();
+    }
+
+    // Re-check sensitive filename policy on the post-canonicalized relative path
+    // so symlinks pointing to `.env`, `.key`, `daemon.token`, etc. inside the root are also blocked.
+    if let Ok(canon_rel) = target_canon.strip_prefix(&root_canon) {
+        for comp in canon_rel.components() {
+            if let std::path::Component::Normal(os) = comp {
+                if let Some(s) = os.to_str() {
+                    if is_sensitive_filename(s) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "Access to sensitive file blocked by QuantSSL Safe Share policy",
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
     }
 
     if target_canon.is_dir() {
@@ -3726,6 +3994,8 @@ async fn serve_lan_share_entry(
             .into_response();
         }
 
+        let share_esc = escape_html(share_name);
+        let rel_esc = escape_html(clean_rel);
         let mut rows = String::new();
         if !clean_rel.is_empty() {
             let parent = std::path::Path::new(clean_rel)
@@ -3733,9 +4003,9 @@ async fn serve_lan_share_entry(
                 .and_then(|p| p.to_str())
                 .unwrap_or("");
             let parent_href = if parent.is_empty() {
-                format!("/shares/{share_name}")
+                format!("/shares/{share_esc}")
             } else {
-                format!("/shares/{share_name}/{parent}")
+                format!("/shares/{share_esc}/{}", escape_html(parent))
             };
             rows.push_str(&format!(
                 r#"<tr><td colspan="3"><a href="{parent_href}" style="color:#f39c12;">⬅ .. (Parent Directory)</a></td></tr>"#
@@ -3743,10 +4013,11 @@ async fn serve_lan_share_entry(
         }
 
         for (name, is_dir, sz) in &entries_list {
+            let name_esc = escape_html(name);
             let href = if clean_rel.is_empty() {
-                format!("/shares/{share_name}/{name}")
+                format!("/shares/{share_esc}/{name_esc}")
             } else {
-                format!("/shares/{share_name}/{clean_rel}/{name}")
+                format!("/shares/{share_esc}/{rel_esc}/{name_esc}")
             };
             let icon = if *is_dir { "📁" } else { "📄" };
             let size_label = if *is_dir {
@@ -3756,7 +4027,7 @@ async fn serve_lan_share_entry(
             };
             rows.push_str(&format!(
                 r#"<tr>
-                    <td><a href="{href}" style="color:#4ecdc4;text-decoration:none;">{icon} {name}</a></td>
+                    <td><a href="{href}" style="color:#4ecdc4;text-decoration:none;">{icon} {name_esc}</a></td>
                     <td>{size_label}</td>
                     <td><a href="{href}" style="color:#2ecc71;font-size:0.82rem;">{act}</a></td>
                 </tr>"#,
@@ -3770,7 +4041,7 @@ async fn serve_lan_share_entry(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>/{share_name}/{clean_rel} — QuantSSL Safe LAN Share</title>
+<title>/{share_esc}/{rel_esc} — QuantSSL Safe LAN Share</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #141625; color: #e6e8f0; padding: 2rem; max-width: 1050px; margin: 0 auto; }}
   h1 {{ color: #4ecdc4; font-size: 1.5rem; margin-bottom: 0.4rem; }}
@@ -3782,7 +4053,7 @@ async fn serve_lan_share_entry(
 </style>
 </head>
 <body>
-  <h1>📂 QuantSSL Safe LAN Share: /{share_name}/{clean_rel}</h1>
+  <h1>📂 QuantSSL Safe LAN Share: /{share_esc}/{rel_esc}</h1>
   <div class="nav">
     <a href="/">🌳 Dashboard</a> · <a href="/shares">📡 All LAN Shares</a> · Seal <code>0x{:04X}</code> ({:?})
   </div>
@@ -3797,8 +4068,32 @@ async fn serve_lan_share_entry(
         return axum::response::Html(html).into_response();
     }
 
-    // Serve regular file with QuantSSL Litany seal + SHA-256 headers
-    match std::fs::read(&target_canon) {
+    // Serve regular file with QuantSSL Litany seal + SHA-256 headers (bounded read)
+    let Ok(meta) = std::fs::metadata(&target_canon) else {
+        return (StatusCode::NOT_FOUND, "Path not found in LAN share").into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::FORBIDDEN, "Only regular files may be served").into_response();
+    }
+    if meta.len() > MAX_SHARE_FILE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("File exceeds {} byte LAN share limit", MAX_SHARE_FILE_BYTES),
+        )
+            .into_response();
+    }
+    let read_res = std::fs::File::open(&target_canon).and_then(|file| {
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_SHARE_FILE_BYTES) as usize);
+        file.take(MAX_SHARE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match read_res {
+        Ok(bytes) if (bytes.len() as u64) > MAX_SHARE_FILE_BYTES => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("File exceeds {} byte LAN share limit", MAX_SHARE_FILE_BYTES),
+        )
+            .into_response(),
         Ok(bytes) => {
             let sha256_hex = hex::encode(Sha256::digest(&bytes));
             let litany = seal_litany_wire_64b(&bytes, &bytes, 1, 80);
@@ -5662,7 +5957,10 @@ mod memory_api_tests {
             .args(["-days", "1", "-nodes", "-subj", "/CN=localhost"])
             .status()
             .expect("openssl available for TLS test");
-        assert!(status.success(), "openssl self-signed cert generation failed");
+        assert!(
+            status.success(),
+            "openssl self-signed cert generation failed"
+        );
 
         let mcp_sub = Router::new().route("/", get(|| async { "mcp-ok" }));
         let https_app = Router::new()
@@ -5682,15 +5980,10 @@ mod memory_api_tests {
         drop(probe);
 
         let (stop_tx, stop_rx) = oneshot::channel();
-        let handle = spawn_quantssl_https_server(
-            bind_addr,
-            cert_path,
-            key_path,
-            https_app,
-            stop_rx,
-        )
-        .await
-        .unwrap();
+        let handle =
+            spawn_quantssl_https_server(bind_addr, cert_path, key_path, https_app, stop_rx)
+                .await
+                .unwrap();
 
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
@@ -5701,7 +5994,12 @@ mod memory_api_tests {
 
         // Public endpoints on 28443: /health and /quantssl/ca.crt only.
         assert_eq!(
-            client.get(format!("{base}/health")).send().await.unwrap().status(),
+            client
+                .get(format!("{base}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
@@ -5759,22 +6057,14 @@ mod memory_api_tests {
             StatusCode::OK
         );
 
-        // Valid ?token= query accepted and sets HttpOnly Secure SameSite=Strict cookie.
+        // Query-string `?token=` credential leaks MUST be rejected even with the right secret.
         let q_resp = client
             .get(format!("{base}/info?token=st_28443_secret"))
             .send()
             .await
             .unwrap();
-        assert_eq!(q_resp.status(), StatusCode::OK);
-        let set_cookie = q_resp
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(set_cookie.contains("st_daemon_token=st_28443_secret"));
-        assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("Secure"));
+        assert_eq!(q_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(q_resp.headers().get("set-cookie").is_none());
 
         // Valid cookie accepted; invalid cookie rejected.
         assert_eq!(
@@ -5800,5 +6090,196 @@ mod memory_api_tests {
 
         let _ = stop_tx.send(());
         let _ = handle.await;
+    }
+
+    #[test]
+    fn daemon_defaults_to_loopback_only_and_host_origin_allowlist() {
+        assert!(!DaemonConfig::default().allow_external);
+        assert!(!crate::config::DaemonConfig::default().allow_external);
+
+        // Strict loopback Host allowlist
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost:28428"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.1:28428"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:28428"));
+
+        // Non-loopback / DNS rebinding Host values rejected
+        assert!(!is_loopback_host(""));
+        assert!(!is_loopback_host("evil.com"));
+        assert!(!is_loopback_host("evil.com:28428"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host("192.168.1.50:28428"));
+        assert!(!is_loopback_host("localhost@evil.com"));
+        assert!(!is_loopback_host("localhost:99999"));
+        assert!(!is_loopback_host("[::1]/path"));
+
+        // Strict loopback Origin allowlist
+        assert!(is_loopback_origin("http://localhost"));
+        assert!(is_loopback_origin("http://localhost:28428"));
+        assert!(is_loopback_origin("https://127.0.0.1:28443"));
+        assert!(is_loopback_origin("http://[::1]:28428"));
+
+        assert!(!is_loopback_origin("null"));
+        assert!(!is_loopback_origin("http://evil.com"));
+        assert!(!is_loopback_origin("https://evil.com:28428"));
+        assert!(!is_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_loopback_origin("http://127.0.0.1/path"));
+        assert!(!is_loopback_origin("file://localhost"));
+    }
+
+    #[tokio::test]
+    async fn loopback_auth_middleware_rejects_dns_rebinding_host_and_origin() {
+        let app = Router::new()
+            .route("/info", get(|| async { "info-ok" }))
+            .layer(middleware::from_fn_with_state(
+                AuthState::new(vec!["st_tok".to_string()], false),
+                auth_middleware,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Valid loopback Host without Origin -> 200
+        let ok = client.get(format!("{base}/info")).send().await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // DNS rebinding Host -> 403 Forbidden
+        let bad_host = client
+            .get(format!("{base}/info"))
+            .header("Host", "rebind.evil.com:28428")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin Origin -> 403 Forbidden
+        let bad_origin = client
+            .get(format!("{base}/info"))
+            .header("Origin", "https://evil.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Sandboxed Origin: null -> 403 Forbidden
+        let null_origin = client
+            .get(format!("{base}/info"))
+            .header("Origin", "null")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
+
+        // Valid loopback Origin -> 200 OK
+        let good_origin = client
+            .get(format!("{base}/info"))
+            .header("Origin", format!("http://127.0.0.1:{}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good_origin.status(), StatusCode::OK);
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn lan_shares_reject_unregistered_root_traversal_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share_dir = tmp.path().join("public_share");
+        let outside_dir = tmp.path().join("outside_secret");
+        std::fs::create_dir_all(&share_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(share_dir.join("hello.txt"), "hello world").unwrap();
+        std::fs::write(share_dir.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(outside_dir.join("passwd.txt"), "root:x:0:0").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside_dir.join("passwd.txt"),
+                share_dir.join("escape_link.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(share_dir.join(".env"), share_dir.join("env_alias.txt"))
+                .unwrap();
+        }
+
+        let mut mesh = crate::memnet::MemnetNodeState::default();
+        let params = HashMap::new();
+
+        // 1. Forged unauthenticated share pointing to `/` MUST be denied (403)
+        let mut forged = crate::memnet::SharedFolderManifest::from_directory(
+            &share_dir,
+            Some("forged_root"),
+            99,
+            "attacker",
+            "0.0.0.0:8423",
+            100,
+        )
+        .unwrap();
+        forged.host_path = "/".to_string();
+        forged.locally_registered = false;
+        mesh.shared_folders
+            .insert("forged_root".to_string(), forged.clone());
+        let resp = serve_lan_share_from_state(&mesh, "forged_root", "etc/passwd", &params);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Even if someone tampered locally_registered=true on host_path="/", root is still rejected
+        forged.locally_registered = true;
+        mesh.shared_folders
+            .insert("forged_root_flag".to_string(), forged);
+        let resp_root =
+            serve_lan_share_from_state(&mesh, "forged_root_flag", "etc/passwd", &params);
+        assert_eq!(resp_root.status(), StatusCode::FORBIDDEN);
+
+        // 2. Properly registered local share works for normal files, blocks traversal & symlinks
+        let valid = crate::memnet::SharedFolderManifest::from_directory(
+            &share_dir,
+            Some("valid_share"),
+            mesh.local_address,
+            &mesh.node_name,
+            "127.0.0.1:8423",
+            100,
+        )
+        .unwrap();
+        mesh.register_local_share(valid).unwrap();
+
+        let ok_resp = serve_lan_share_from_state(&mesh, "valid_share", "hello.txt", &params);
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let trav_resp = serve_lan_share_from_state(
+            &mesh,
+            "valid_share",
+            "../outside_secret/passwd.txt",
+            &params,
+        );
+        assert_eq!(trav_resp.status(), StatusCode::FORBIDDEN);
+
+        #[cfg(unix)]
+        {
+            let escape_resp =
+                serve_lan_share_from_state(&mesh, "valid_share", "escape_link.txt", &params);
+            assert_eq!(escape_resp.status(), StatusCode::FORBIDDEN);
+
+            let env_link_resp =
+                serve_lan_share_from_state(&mesh, "valid_share", "env_alias.txt", &params);
+            assert_eq!(env_link_resp.status(), StatusCode::FORBIDDEN);
+        }
     }
 }

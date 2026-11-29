@@ -227,10 +227,10 @@ fn share(path: &str, quota_mb: u64) -> Result<Value> {
         quota_mb,
     )
     .context("Failed to build share manifest")?;
-    let announce = crate::memnet::MemnetPayload::FolderShareAnnounce(manifest.clone());
     state
-        .shared_folders
-        .insert(manifest.share_name.clone(), manifest.clone());
+        .register_local_share(manifest.clone())
+        .context("Failed to register local shared folder")?;
+    let announce = crate::memnet::MemnetPayload::FolderShareAnnounce(manifest.clone());
     state.save().context("Failed to persist shared folder")?;
     if let Ok(raw) = announce.into_raw_packet(vec![0xF1]) {
         let _ = state.broadcast_lan_udp(&raw);

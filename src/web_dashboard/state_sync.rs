@@ -345,7 +345,20 @@ pub struct HintMessageDto {
 // ============================================================================
 
 /// Handle WebSocket upgrade for state sync
-pub async fn state_handler(ws: WebSocketUpgrade, State(state): State<SharedState>) -> Response {
+pub(crate) async fn state_handler(
+    headers: axum::http::HeaderMap,
+    axum::extract::Extension(allowed): axum::extract::Extension<super::server::AllowedNetworks>,
+    State(state): State<SharedState>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    use axum::response::IntoResponse;
+    if let Err(err) = super::websocket::check_ws_origin(&headers, &allowed) {
+        return err.into_response();
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
     ws.on_upgrade(|socket| handle_state_socket(socket, state))
 }
 

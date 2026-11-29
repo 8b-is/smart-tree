@@ -82,6 +82,52 @@ pub struct DashboardState {
     pub collab_hub: SharedCollabHub,
     /// Pending AI prompts waiting for user answers
     pub prompt_manager: PromptManager,
+    /// Per-instance 256-bit random session token required for terminal WebSocket auth
+    pub session_token: String,
+}
+
+fn generate_session_token() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 32] = rng.gen();
+    hex::encode(bytes)
+}
+
+/// Extract a dashboard session/auth token from `Authorization: Bearer <token>`,
+/// `X-Dashboard-Token: <token>`, or `Cookie: st_dashboard_session=<token>`.
+pub(crate) fn extract_dashboard_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(auth) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth.strip_prefix("Bearer ") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(tok) = headers
+        .get("x-dashboard-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for value in headers.get_all(axum::http::header::COOKIE) {
+        if let Ok(raw) = value.to_str() {
+            for part in raw.split(';') {
+                if let Some(tok) = part.trim().strip_prefix("st_dashboard_session=") {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl DashboardState {
@@ -95,6 +141,7 @@ impl DashboardState {
             user_hints: Arc::new(RwLock::new(UserHintsQueue::default())),
             collab_hub: create_hub(),
             prompt_manager: PromptManager::new(),
+            session_token: generate_session_token(),
         }
     }
 

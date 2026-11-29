@@ -5607,12 +5607,10 @@ pub fn handle_memnet_command(cmd: &crate::cli::MemnetCommand) -> Result<()> {
                 &endpoint,
                 cmd.quota_mb,
             )?;
+            state.register_local_share(manifest.clone())?;
             let pkt =
                 MemnetPayload::FolderShareAnnounce(manifest.clone()).into_raw_packet(vec![0xF2])?; // 2-level local cascade broadcast
             let udp_sent = state.broadcast_lan_udp(&pkt);
-            state
-                .shared_folders
-                .insert(manifest.share_name.clone(), manifest.clone());
             let state_path = state.save()?;
 
             if cmd.json {

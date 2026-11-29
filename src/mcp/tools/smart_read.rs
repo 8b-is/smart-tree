@@ -352,28 +352,67 @@ pub fn should_expand_for_context(func: &CollapsedFunction, context_keywords: &[S
     false
 }
 
+/// Maximum file size read by `smart_read` (10 MiB) to prevent OOM on giant files.
+pub const MAX_SMART_READ_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Read a UTF-8 file with a hard byte ceiling (`max_bytes`) to prevent OOM.
+pub(crate) fn read_file_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("Failed to stat file {}: {}", path.display(), e))?;
+    if !metadata.is_file() {
+        anyhow::bail!("Path is not a regular file: {}", path.display());
+    }
+    if metadata.len() > max_bytes {
+        anyhow::bail!(
+            "File too large for smart_read ({} bytes exceeds {} byte limit): {}",
+            metadata.len(),
+            max_bytes,
+            path.display()
+        );
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| anyhow::anyhow!("Failed to open file: {}", e))?;
+    let mut buf = Vec::with_capacity(metadata.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
+    if (buf.len() as u64) > max_bytes {
+        anyhow::bail!(
+            "File too large for smart_read (exceeds {} byte limit): {}",
+            max_bytes,
+            path.display()
+        );
+    }
+    String::from_utf8(buf).map_err(|e| anyhow::anyhow!("File is not valid UTF-8: {}", e))
+}
+
 /// Main smart read handler
 pub async fn smart_read(args: Value, ctx: Arc<McpContext>) -> Result<Value> {
     let args: SmartReadArgs = serde_json::from_value(args)?;
-    let path = PathBuf::from(&args.file_path);
+    let raw_path = PathBuf::from(&args.file_path);
 
-    // Security check
-    if !is_path_allowed(&path, &ctx.config) {
-        return Err(anyhow::anyhow!("Path not allowed: {}", path.display()));
+    // Security check (canonicalizes symlinks and `..`)
+    if !is_path_allowed(&raw_path, &ctx.config) {
+        return Err(anyhow::anyhow!("Path not allowed: {}", raw_path.display()));
     }
 
-    // Check if file exists
-    if !path.exists() {
-        return Err(anyhow::anyhow!("File not found: {}", path.display()));
+    // Check if file exists and resolve canonical path before opening
+    if !raw_path.exists() {
+        return Err(anyhow::anyhow!("File not found: {}", raw_path.display()));
+    }
+    let path = std::fs::canonicalize(&raw_path)
+        .map_err(|e| anyhow::anyhow!("Failed to resolve path {}: {}", raw_path.display(), e))?;
+    if !is_path_allowed(&path, &ctx.config) {
+        return Err(anyhow::anyhow!("Path not allowed: {}", path.display()));
     }
 
     if !path.is_file() {
         return Err(anyhow::anyhow!("Path is not a file: {}", path.display()));
     }
 
-    // Read file content
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
+    // Read file content with bounded size limit against OOM
+    let content = read_file_bounded_utf8(&path, MAX_SMART_READ_BYTES)?;
 
     // Detect language for smart compression
     let language = detect_language(&path);
@@ -559,4 +598,28 @@ pub async fn smart_read(args: Value, ctx: Arc<McpContext>) -> Result<Value> {
         }],
         "metadata": metadata
     }))
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn smart_read_bounded_reader_caps_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let small = tmp.path().join("small.rs");
+        let large = tmp.path().join("large.rs");
+        std::fs::write(&small, "fn main() {}\n").unwrap();
+        std::fs::write(&large, vec![b'x'; 2048]).unwrap();
+
+        let ok = read_file_bounded_utf8(&small, 1024).unwrap();
+        assert_eq!(ok, "fn main() {}\n");
+
+        let err = read_file_bounded_utf8(&large, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 1024 byte limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(MAX_SMART_READ_BYTES, 10 * 1024 * 1024);
+    }
 }

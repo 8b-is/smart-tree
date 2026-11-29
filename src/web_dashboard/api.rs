@@ -93,6 +93,189 @@ fn get_git_branch(cwd: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Maximum bytes read by `/api/file` and `/api/markdown` (1 MB)
+pub const MAX_API_READ_BYTES: u64 = 1_000_000;
+
+/// Maximum bytes accepted by `POST /api/file` (2 MiB)
+pub const MAX_API_WRITE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum tree depth accepted by `/api/tree`
+const MAX_TREE_DEPTH: usize = 16;
+
+/// Canonicalize `base` and `requested` (must exist) and enforce strict containment
+/// inside `base_canon`, rejecting `..` traversal and symlinks escaping `base_canon`.
+fn resolve_existing_path_within(
+    base: &std::path::Path,
+    requested: Option<&str>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let base_canon = base.canonicalize().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Workspace root inaccessible: {}", e),
+        )
+    })?;
+
+    let candidate = match requested {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err((StatusCode::BAD_REQUEST, "Invalid path".to_string()));
+            }
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_canon.join(p)
+            }
+        }
+        None => return Ok(base_canon),
+    };
+
+    let target_canon = candidate
+        .canonicalize()
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?;
+
+    if !target_canon.starts_with(&base_canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path traversal outside workspace root denied".to_string(),
+        ));
+    }
+
+    Ok(target_canon)
+}
+
+/// Canonicalize `base` and resolve a target file path for writing (existing file or
+/// new file inside an existing canonical parent), enforcing strict `starts_with(&base_canon)`
+/// and rejecting escaping or dangling symlinks.
+fn resolve_write_path_within(
+    base: &std::path::Path,
+    requested: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    if requested.is_empty() || requested.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid file path".to_string()));
+    }
+
+    let base_canon = base.canonicalize().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Workspace root inaccessible: {}", e),
+        )
+    })?;
+
+    let req = std::path::Path::new(requested);
+    let candidate = if req.is_absolute() {
+        req.to_path_buf()
+    } else {
+        base_canon.join(req)
+    };
+
+    // Inspect symlink_metadata without following the final symlink so dangling
+    // or escaping symlinks are always detected and rejected.
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            let target_canon = candidate.canonicalize().map_err(|_| {
+                (
+                    StatusCode::FORBIDDEN,
+                    "Dangling symlink write target denied".to_string(),
+                )
+            })?;
+            if !target_canon.starts_with(&base_canon) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Symlink target outside workspace root denied".to_string(),
+                ));
+            }
+            if target_canon.is_dir() {
+                return Err((StatusCode::BAD_REQUEST, "Path is a directory".to_string()));
+            }
+            return Ok(target_canon);
+        }
+
+        let target_canon = candidate
+            .canonicalize()
+            .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?;
+        if !target_canon.starts_with(&base_canon) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path traversal outside workspace root denied".to_string(),
+            ));
+        }
+        if target_canon.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "Path is a directory".to_string()));
+        }
+        return Ok(target_canon);
+    }
+
+    // Target does not exist yet: canonicalize its parent directory and validate the leaf name.
+    let file_name = candidate.file_name().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid target filename".to_string(),
+        )
+    })?;
+    let mut name_comps = std::path::Path::new(file_name).components();
+    let is_single_normal = matches!(
+        (name_comps.next(), name_comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !is_single_normal {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid target filename".to_string(),
+        ));
+    }
+
+    let parent = candidate.parent().ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "Path outside workspace root denied".to_string(),
+        )
+    })?;
+    let parent_canon = parent.canonicalize().map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("Parent directory not found: {}", e),
+        )
+    })?;
+    if !parent_canon.starts_with(&base_canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path traversal outside workspace root denied".to_string(),
+        ));
+    }
+
+    Ok(parent_canon.join(file_name))
+}
+
+fn read_bounded_utf8(path: &std::path::Path, limit: u64) -> Result<String, (StatusCode, String)> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to open file: {}", e),
+        )
+    })?;
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to read file: {}", e),
+        )
+    })?;
+    if (buf.len() as u64) > limit {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("File exceeds {} byte read limit", limit),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("File is not valid UTF-8: {}", e),
+        )
+    })
+}
+
 /// List files in a directory
 pub async fn list_files(
     State(state): State<SharedState>,
@@ -103,21 +286,7 @@ pub async fn list_files(
         s.cwd.clone()
     };
 
-    let path = match &query.path {
-        Some(p) => {
-            let requested = PathBuf::from(p);
-            if requested.is_absolute() {
-                requested
-            } else {
-                base_path.join(requested)
-            }
-        }
-        None => base_path,
-    };
-
-    let path = path
-        .canonicalize()
-        .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?;
+    let path = resolve_existing_path_within(&base_path, query.path.as_deref())?;
 
     let mut entries = Vec::new();
 
@@ -166,24 +335,36 @@ pub async fn list_files(
     Ok(Json(entries))
 }
 
-/// Read file content
+/// Read file content (strictly confined to canonicalized `state.cwd` with bounded read size)
 pub async fn read_file(
+    State(state): State<SharedState>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<FileContent>, (StatusCode, String)> {
-    let path = query.path.ok_or_else(|| {
+    let requested = query.path.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "Missing path parameter".to_string(),
         )
     })?;
 
-    let path = PathBuf::from(&path);
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_existing_path_within(&base_path, Some(&requested))?;
 
     let metadata = fs::metadata(&path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {}", e)))?;
 
     if metadata.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Path is a directory".to_string()));
+    }
+    if !metadata.is_file() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only regular files can be read".to_string(),
+        ));
     }
 
     let size = metadata.len();
@@ -193,15 +374,13 @@ pub async fn read_file(
 
     let content = if is_binary {
         "[Binary file]".to_string()
-    } else if size > 1_000_000 {
-        "[File too large to display]".to_string()
+    } else if size > MAX_API_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("File exceeds {} byte read limit", MAX_API_READ_BYTES),
+        ));
     } else {
-        fs::read_to_string(&path).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to read file: {}", e),
-            )
-        })?
+        read_bounded_utf8(&path, MAX_API_READ_BYTES)?
     };
 
     let mime_type = get_mime_type(&path);
@@ -215,11 +394,24 @@ pub async fn read_file(
     }))
 }
 
-/// Write file content
+/// Write file content (strictly confined to canonicalized `state.cwd`, rejecting escaping symlinks and oversized payloads)
 pub async fn write_file(
+    State(state): State<SharedState>,
     Json(request): Json<WriteFileRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let path = PathBuf::from(&request.path);
+    if request.content.len() > MAX_API_WRITE_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Write payload exceeds {} byte limit", MAX_API_WRITE_BYTES),
+        ));
+    }
+
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_write_path_within(&base_path, &request.path)?;
 
     fs::write(&path, &request.content).map_err(|e| {
         (
@@ -241,12 +433,8 @@ pub async fn get_tree(
         s.cwd.clone()
     };
 
-    let path = match &query.path {
-        Some(p) => PathBuf::from(p),
-        None => base_path,
-    };
-
-    let depth = query.depth.unwrap_or(3);
+    let path = resolve_existing_path_within(&base_path, query.path.as_deref())?;
+    let depth = query.depth.unwrap_or(3).min(MAX_TREE_DEPTH);
 
     let nodes = collect_tree(&path, depth, 0)?;
 
@@ -318,19 +506,40 @@ fn collect_tree(
     Ok(entries)
 }
 
-/// Render markdown to HTML
+/// Render markdown to HTML (strictly confined to canonicalized `state.cwd` with bounded read size)
 pub async fn render_markdown(
+    State(state): State<SharedState>,
     Query(query): Query<PathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let path = query.path.ok_or_else(|| {
+    let requested = query.path.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "Missing path parameter".to_string(),
         )
     })?;
 
-    let content = fs::read_to_string(&path)
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_existing_path_within(&base_path, Some(&requested))?;
+    let meta = fs::metadata(&path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {}", e)))?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_API_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("File exceeds {} byte read limit", MAX_API_READ_BYTES),
+        ));
+    }
+
+    let content = read_bounded_utf8(&path, MAX_API_READ_BYTES)?;
 
     // Return raw markdown - client will render with marked.js
     Ok(content)

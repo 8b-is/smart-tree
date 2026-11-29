@@ -692,7 +692,7 @@ async fn main() -> Result<()> {
 
     if cli.http_daemon {
         // Launch HTTP daemon with MCP, LLM proxy, The Custodian
-        return run_daemon(cli.scan_opts.sse_port).await;
+        return run_daemon(cli.scan_opts.sse_port, cli.allow_external).await;
     }
 
     if cli.up {
@@ -1206,7 +1206,7 @@ async fn run_web_dashboard(
 }
 
 /// Run the Smart Tree Daemon - System-wide AI context service
-async fn run_daemon(port: u16) -> Result<()> {
+async fn run_daemon(port: u16, allow_external_flag: bool) -> Result<()> {
     use st::daemon::{start_daemon, DaemonConfig};
 
     // Load user config for daemon settings
@@ -1221,7 +1221,7 @@ async fn run_daemon(port: u16) -> Result<()> {
         watch_paths: vec![cwd], // Just current dir, not entire HOME
         orchestrator_url: Some("wss://gpu.foken.ai/api/credits".to_string()),
         enable_credits: true,
-        allow_external: st_config.daemon.allow_external,
+        allow_external: allow_external_flag || st_config.daemon.allow_external,
     };
 
     start_daemon(config).await

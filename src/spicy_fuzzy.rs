@@ -15,6 +15,49 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::memory_manager::MemoryManager;
 
+/// Maximum compressed `.m8` context cache file size (4 MiB).
+pub const MAX_M8_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum decompressed `.m8` context cache payload and `bincode` decode size (16 MiB).
+pub const MAX_M8_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of `.m8` context cache files loaded from `.st/contexts`.
+pub const MAX_M8_CONTEXT_FILES: usize = 64;
+
+/// Decompress and deserialize a cached `DirectoryContext` with hard byte ceilings
+/// on both zlib expansion and `bincode` allocation to defeat zip/deserialization bombs.
+pub(crate) fn decode_m8_context_bounded(compressed: &[u8]) -> Result<DirectoryContext> {
+    use bincode::Options;
+    use std::io::Read;
+
+    anyhow::ensure!(
+        (compressed.len() as u64) <= MAX_M8_COMPRESSED_BYTES,
+        "Compressed M8 context ({} bytes) exceeds {} byte limit",
+        compressed.len(),
+        MAX_M8_COMPRESSED_BYTES
+    );
+
+    let decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut data = Vec::new();
+    decoder
+        .take(MAX_M8_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut data)?;
+
+    anyhow::ensure!(
+        (data.len() as u64) <= MAX_M8_DECOMPRESSED_BYTES,
+        "Decompressed M8 context exceeds {} byte limit",
+        MAX_M8_DECOMPRESSED_BYTES
+    );
+
+    let context: DirectoryContext = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_M8_DECOMPRESSED_BYTES)
+        .deserialize(&data)?;
+
+    Ok(context)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileMatch {
     pub path: PathBuf,
@@ -291,7 +334,7 @@ impl SpicyFuzzySearch {
         Ok(())
     }
 
-    /// Load cached contexts from M8 files
+    /// Load cached contexts from M8 files (with bounded file count, zlib, and bincode decode limits)
     fn load_contexts_from_m8() -> Result<HashMap<PathBuf, DirectoryContext>> {
         let mut contexts = HashMap::new();
         let cwd = std::env::current_dir()?;
@@ -301,21 +344,25 @@ impl SpicyFuzzySearch {
             return Ok(contexts);
         }
 
+        let mut loaded = 0usize;
         for entry in fs::read_dir(contexts_dir)? {
+            if loaded >= MAX_M8_CONTEXT_FILES {
+                break;
+            }
             let entry = entry?;
             let path = entry.path();
 
             if path.extension().and_then(|e| e.to_str()) == Some("m8") {
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > MAX_M8_COMPRESSED_BYTES {
+                    continue;
+                }
                 if let Ok(compressed) = fs::read(&path) {
-                    // Decompress and deserialize
-                    use std::io::Read;
-                    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                    let mut data = Vec::new();
-
-                    if decoder.read_to_end(&mut data).is_ok() {
-                        if let Ok(context) = bincode::deserialize::<DirectoryContext>(&data) {
-                            contexts.insert(context.path.clone(), context);
-                        }
+                    if let Ok(context) = decode_m8_context_bounded(&compressed) {
+                        contexts.insert(context.path.clone(), context);
+                        loaded += 1;
                     }
                 }
             }
@@ -361,4 +408,52 @@ impl SpicyFuzzySearch {
 /// Integration point for the spicy TUI
 pub fn create_fuzzy_searcher() -> Result<SpicyFuzzySearch> {
     SpicyFuzzySearch::new()
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn decode_m8_context_bounded_round_trips_and_rejects_zlib_and_bincode_bombs() {
+        // 1. Valid DirectoryContext round-trips cleanly
+        let ctx = DirectoryContext {
+            path: PathBuf::from("/tmp/sample"),
+            files: vec![PathBuf::from("/tmp/sample/lib.rs")],
+            file_contents_hash: HashMap::from([(PathBuf::from("/tmp/sample/lib.rs"), 42u64)]),
+            last_scan: SystemTime::UNIX_EPOCH,
+            wave_signature: 0x1234_5678,
+        };
+        let raw = bincode::serialize(&ctx).unwrap();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let decoded = decode_m8_context_bounded(&compressed).unwrap();
+        assert_eq!(decoded.path, ctx.path);
+        assert_eq!(decoded.files, ctx.files);
+        assert_eq!(decoded.wave_signature, ctx.wave_signature);
+
+        // 2. Zlib bomb (> MAX_M8_DECOMPRESSED_BYTES of zeros compressing to tiny stream) rejected
+        let bomb_plain = vec![0u8; (MAX_M8_DECOMPRESSED_BYTES as usize) + 4096];
+        let mut bomb_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        bomb_enc.write_all(&bomb_plain).unwrap();
+        let bomb_compressed = bomb_enc.finish().unwrap();
+        assert!(
+            (bomb_compressed.len() as u64) < MAX_M8_COMPRESSED_BYTES,
+            "test bomb must fit under compressed cap to exercise decompressed cap"
+        );
+        assert!(decode_m8_context_bounded(&bomb_compressed).is_err());
+
+        // 3. Crafted bincode allocation bomb (claims 10^15-byte PathBuf string) rejected safely
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&(1_000_000_000_000_000u64).to_le_bytes());
+        crafted.extend_from_slice(b"short");
+        let mut crafted_enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        crafted_enc.write_all(&crafted).unwrap();
+        let crafted_compressed = crafted_enc.finish().unwrap();
+        assert!(decode_m8_context_bounded(&crafted_compressed).is_err());
+    }
 }

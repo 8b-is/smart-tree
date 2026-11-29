@@ -1,22 +1,74 @@
 //! WebSocket handlers for terminal and state updates
 
-use super::{pty, SharedState, TerminalMessage};
+use super::{extract_dashboard_token, pty, server::AllowedNetworks, SharedState, TerminalMessage};
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade},
+        Extension, State,
     },
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// WebSocket handler for terminal connections
+/// Validate the WebSocket `Origin` header against the dashboard's allowed origins.
+/// Rejects missing, malformed, multiple, `null`, or non-allowlisted origins to stop CSWSH.
+pub(crate) fn check_ws_origin(
+    headers: &HeaderMap,
+    allowed: &AllowedNetworks,
+) -> Result<(), (StatusCode, &'static str)> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = origins.next() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Origin header required for WebSocket upgrade",
+        ));
+    };
+    if origins.next().is_some() {
+        return Err((StatusCode::FORBIDDEN, "Multiple Origin headers rejected"));
+    }
+    let Ok(origin) = first.to_str() else {
+        return Err((StatusCode::FORBIDDEN, "Invalid Origin header"));
+    };
+    if !allowed.is_origin_allowed(origin) {
+        return Err((StatusCode::FORBIDDEN, "Forbidden WebSocket Origin"));
+    }
+    Ok(())
+}
+
+/// WebSocket handler for terminal connections.
+/// Enforces strict `Origin` validation AND constant-time session token verification
+/// BEFORE calling `ws.on_upgrade`, closing CSWSH PTY RCE.
 pub async fn terminal_handler(
-    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Extension(allowed): Extension<AllowedNetworks>,
     State(state): State<SharedState>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_ws_origin(&headers, &allowed) {
+        return err.into_response();
+    }
+
+    let expected_token = state.read().await.session_token.clone();
+    let provided = extract_dashboard_token(&headers);
+    if !provided
+        .as_deref()
+        .is_some_and(|tok| crate::daemon::ct_token_matches(&expected_token, tok))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Valid dashboard session token required for terminal WebSocket",
+        )
+            .into_response();
+    }
+
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
+
     ws.on_upgrade(|socket| handle_terminal(socket, state))
 }
 

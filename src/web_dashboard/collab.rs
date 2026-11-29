@@ -73,9 +73,18 @@ fn parse_participant_type(s: &str) -> ParticipantType {
 
 /// WebSocket handler for collaboration
 pub async fn collab_handler(
-    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    axum::extract::Extension(allowed): axum::extract::Extension<super::server::AllowedNetworks>,
     State(state): State<SharedState>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
+    if let Err(err) = super::websocket::check_ws_origin(&headers, &allowed) {
+        return err.into_response();
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
     let hub = state.read().await.collab_hub.clone();
     ws.on_upgrade(move |socket| handle_collab_socket(socket, hub))
 }

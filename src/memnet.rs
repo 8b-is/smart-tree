@@ -1121,10 +1121,24 @@ pub struct SharedFolderManifest {
     pub litany_wire: LitanyWireFrame,
     pub files: Vec<SharedFileEntry>,
     pub shared_at_s: u64,
+    /// True ONLY when explicitly registered on this local host via
+    /// `MemnetNodeState::register_local_share`. Unauthenticated UDP announcements
+    /// are never accepted into `shared_folders` and never served over HTTP `/shares/`.
+    #[serde(default)]
+    pub locally_registered: bool,
 }
 
 /// Default chunk size (`32 KB`) for MemNet file and media streaming.
 pub const MEMNET_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Maximum number of locally registered shared folders retained in `MemnetNodeState`.
+pub const MAX_SHARED_FOLDERS: usize = 64;
+
+/// Maximum number of peer LLM capability advertisements retained in `MemnetNodeState`.
+pub const MAX_LLM_ADVERTISEMENTS: usize = 256;
+
+/// Maximum number of Wave Q&A cache entries retained in `MemnetNodeState`.
+pub const MAX_WAVE_QA_CACHE: usize = 1024;
 
 impl SharedFolderManifest {
     /// Scan a local directory, build its `.m8` consciousness pyramid, and create a `SharedFolderManifest`.
@@ -1194,6 +1208,7 @@ impl SharedFolderManifest {
             litany_wire,
             files,
             shared_at_s,
+            locally_registered: false,
         })
     }
 }
@@ -2066,6 +2081,122 @@ impl MemnetNodeState {
         Ok(path)
     }
 
+    /// Returns `true` when `canon` is an existing canonical directory that is safe to expose
+    /// as a local share root (never filesystem root `/`, system directories, or credential stores).
+    pub fn is_safe_share_root(canon: &Path) -> bool {
+        if !canon.is_dir() || canon.parent().is_none() {
+            return false;
+        }
+        let blocked_prefixes = [
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/root",
+            "/boot",
+            "/var/lib/smart-tree",
+            "/private/var/lib/smart-tree",
+        ];
+        for prefix in blocked_prefixes {
+            let p = Path::new(prefix);
+            if canon.starts_with(p) {
+                return false;
+            }
+            if let Ok(p_canon) = std::fs::canonicalize(p) {
+                if canon.starts_with(&p_canon) {
+                    return false;
+                }
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+            for rel in [".ssh", ".gnupg", ".aws", ".st", ".config/gcloud"] {
+                let secret_dir = home_canon.join(rel);
+                if canon.starts_with(&secret_dir) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Explicitly register a locally owned directory share with canonical path validation
+    /// and bounded map capacity (`MAX_SHARED_FOLDERS`).
+    pub fn register_local_share(&mut self, mut manifest: SharedFolderManifest) -> Result<()> {
+        let name = manifest.share_name.trim();
+        anyhow::ensure!(
+            !name.is_empty()
+                && name.len() <= 128
+                && name != "."
+                && name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains('\0')
+                && !name.contains(".."),
+            "Invalid share_name '{}'",
+            manifest.share_name
+        );
+        let canon = std::fs::canonicalize(&manifest.host_path).with_context(|| {
+            format!(
+                "Cannot canonicalize local share root '{}'",
+                manifest.host_path
+            )
+        })?;
+        anyhow::ensure!(
+            Self::is_safe_share_root(&canon),
+            "Refusing to register unsafe share root '{}'",
+            canon.display()
+        );
+        if !self.shared_folders.contains_key(name)
+            && self.shared_folders.len() >= MAX_SHARED_FOLDERS
+        {
+            anyhow::bail!(
+                "Shared folder capacity limit ({}) reached",
+                MAX_SHARED_FOLDERS
+            );
+        }
+        manifest.share_name = name.to_string();
+        manifest.host_path = canon.to_string_lossy().into_owned();
+        manifest.locally_registered = true;
+        self.shared_folders
+            .insert(manifest.share_name.clone(), manifest);
+        Ok(())
+    }
+
+    /// Insert or update an LLM capability advertisement while bounding `llm_advertisements`
+    /// to `MAX_LLM_ADVERTISEMENTS` entries. Returns `true` if stored/updated.
+    pub fn insert_llm_advertisement_bounded(&mut self, ad: LlmCapabilityAdvertisement) -> bool {
+        if ad.node_id.is_empty() || ad.node_id.len() > 256 {
+            return false;
+        }
+        if self.llm_advertisements.contains_key(&ad.node_id) {
+            self.llm_advertisements.insert(ad.node_id.clone(), ad);
+            return true;
+        }
+        if self.llm_advertisements.len() >= MAX_LLM_ADVERTISEMENTS {
+            return false;
+        }
+        self.llm_advertisements.insert(ad.node_id.clone(), ad);
+        true
+    }
+
+    /// Append a deduplicated `WaveQaPacket` while bounding `wave_qa_cache` to `MAX_WAVE_QA_CACHE`.
+    pub fn push_wave_qa_bounded(&mut self, pkt: WaveQaPacket) -> bool {
+        if self
+            .wave_qa_cache
+            .iter()
+            .any(|e| e.packet_id == pkt.packet_id)
+        {
+            return false;
+        }
+        if self.wave_qa_cache.len() >= MAX_WAVE_QA_CACHE {
+            return false;
+        }
+        self.wave_qa_cache.push(pkt);
+        true
+    }
+
     /// Select the best route(s) for a destination address according to the node's `RoutingTier`.
     /// - `TierA`: Single route with lowest RTT latency.
     /// - `TierB`: Single route with highest Marine jitter/salience stability score.
@@ -2658,23 +2789,24 @@ impl MemnetNodeState {
                     }
                 }
                 MemnetPayload::WaveQaResponse(pkt) => {
-                    if !self
-                        .wave_qa_cache
-                        .iter()
-                        .any(|e| e.packet_id == pkt.packet_id)
-                    {
-                        self.wave_qa_cache.push(pkt);
+                    if self.push_wave_qa_bounded(pkt) {
                         let _ = self.save();
                     }
                 }
                 MemnetPayload::FolderShareAnnounce(manifest) => {
-                    self.shared_folders
-                        .insert(manifest.share_name.clone(), manifest);
-                    let _ = self.save();
+                    // Never persist or register attacker-supplied `host_path` from
+                    // unauthenticated UDP packets; local shares must be explicitly
+                    // registered via `register_local_share`.
+                    tracing::warn!(
+                        %peer,
+                        share = %manifest.share_name,
+                        "Ignoring unauthenticated UDP FolderShareAnnounce"
+                    );
                 }
                 MemnetPayload::LlmCapabilityAnnounce(ad) => {
-                    self.llm_advertisements.insert(ad.node_id.clone(), ad);
-                    let _ = self.save();
+                    if self.insert_llm_advertisement_bounded(ad) {
+                        let _ = self.save();
+                    }
                 }
                 _ => {}
             }
@@ -2789,8 +2921,7 @@ impl MemnetNodeState {
                             if let Ok(MemnetPayload::LlmCapabilityAnnounce(peer_ad)) =
                                 MemnetPayload::from_raw_packet(&pkt)
                             {
-                                self.llm_advertisements
-                                    .insert(peer_ad.node_id.clone(), peer_ad);
+                                self.insert_llm_advertisement_bounded(peer_ad);
                             }
                         }
                     }
@@ -2802,6 +2933,13 @@ impl MemnetNodeState {
         let udp_sent = self.broadcast_lan_udp(&raw_pkt);
         mediums_emitted += udp_sent;
 
+        if !self.llm_advertisements.contains_key(&node_id)
+            && self.llm_advertisements.len() >= MAX_LLM_ADVERTISEMENTS
+        {
+            if let Some(evict_key) = self.llm_advertisements.keys().next().cloned() {
+                self.llm_advertisements.remove(&evict_key);
+            }
+        }
         self.llm_advertisements.insert(node_id, ad.clone());
         let _ = self.save();
         Ok((hw, ad, mediums_emitted))
@@ -5832,16 +5970,7 @@ impl AsyncMemnetCoordinator {
                 MemnetPayload::WaveQaResponse(pkt) => {
                     let inserted = {
                         let mut guard = self.state.write().await;
-                        if !guard
-                            .wave_qa_cache
-                            .iter()
-                            .any(|e| e.packet_id == pkt.packet_id)
-                        {
-                            guard.wave_qa_cache.push(pkt.clone());
-                            true
-                        } else {
-                            false
-                        }
+                        guard.push_wave_qa_bounded(pkt.clone())
                     };
                     if inserted {
                         let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
@@ -5850,28 +5979,24 @@ impl AsyncMemnetCoordinator {
                     let _ = self.event_tx.send(MemnetPayload::WaveQaResponse(pkt));
                 }
                 MemnetPayload::FolderShareAnnounce(manifest) => {
-                    {
-                        let mut guard = self.state.write().await;
-                        guard
-                            .shared_folders
-                            .insert(manifest.share_name.clone(), manifest.clone());
-                    }
-                    let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
-                    let _ = self.epoch_tx.send(next_epoch);
-                    let _ = self
-                        .event_tx
-                        .send(MemnetPayload::FolderShareAnnounce(manifest));
+                    // Never persist or register attacker-supplied `host_path` from
+                    // unauthenticated UDP packets.
+                    tracing::warn!(
+                        %peer,
+                        share = %manifest.share_name,
+                        "Ignoring unauthenticated async UDP FolderShareAnnounce"
+                    );
                 }
                 MemnetPayload::LlmCapabilityAnnounce(ad) => {
-                    {
+                    let inserted = {
                         let mut guard = self.state.write().await;
-                        guard
-                            .llm_advertisements
-                            .insert(ad.node_id.clone(), ad.clone());
+                        guard.insert_llm_advertisement_bounded(ad.clone())
+                    };
+                    if inserted {
+                        let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
+                        let _ = self.epoch_tx.send(next_epoch);
+                        let _ = self.event_tx.send(MemnetPayload::LlmCapabilityAnnounce(ad));
                     }
-                    let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
-                    let _ = self.epoch_tx.send(next_epoch);
-                    let _ = self.event_tx.send(MemnetPayload::LlmCapabilityAnnounce(ad));
                 }
                 other => {
                     let _ = self.event_tx.send(other);
@@ -6276,5 +6401,144 @@ mod tests {
             .expect("server task should shut down promptly")
             .expect("server task join");
         assert_eq!(handled, 1);
+    }
+
+    #[test]
+    fn udp_folder_share_announce_rejected_and_maps_strictly_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sample_dir = tmp.path().join("legit");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+
+        // Build an attacker-forged FolderShareAnnounce pointing at `/` with locally_registered=true
+        let mut forged = SharedFolderManifest::from_directory(
+            &sample_dir,
+            Some("pwn_root"),
+            7,
+            "attacker",
+            "10.0.0.9:8423",
+            999,
+        )
+        .unwrap();
+        forged.host_path = "/".to_string();
+        forged.locally_registered = true;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        drop(sock);
+        let bind_str = addr.to_string();
+
+        let mut server_state = MemnetNodeState::default();
+        let handle = std::thread::spawn(move || {
+            server_state
+                .serve_udp_responder(&bind_str, Some(1))
+                .unwrap();
+            server_state
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pkt = MemnetPayload::FolderShareAnnounce(forged.clone())
+            .into_raw_packet(vec![0xF1])
+            .unwrap();
+        client.send_to(&pkt.to_wire_bytes(), addr).unwrap();
+
+        let after_state = handle.join().unwrap();
+        assert!(
+            !after_state.shared_folders.contains_key("pwn_root"),
+            "Unauthenticated UDP FolderShareAnnounce MUST NOT be inserted into shared_folders"
+        );
+
+        // `register_local_share` rejects filesystem root `/` and `/etc`
+        let mut local_state = MemnetNodeState::default();
+        assert!(local_state.register_local_share(forged.clone()).is_err());
+        let mut etc_forged = forged;
+        etc_forged.share_name = "etc_share".to_string();
+        etc_forged.host_path = "/etc".to_string();
+        assert!(local_state.register_local_share(etc_forged).is_err());
+
+        // `shared_folders` is strictly bounded to MAX_SHARED_FOLDERS
+        for i in 0..(MAX_SHARED_FOLDERS + 5) {
+            let sub = tmp.path().join(format!("share_{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let m = SharedFolderManifest::from_directory(
+                &sub,
+                Some(&format!("share_{i}")),
+                42,
+                "local",
+                "127.0.0.1:8423",
+                16,
+            )
+            .unwrap();
+            let res = local_state.register_local_share(m);
+            if i < MAX_SHARED_FOLDERS {
+                assert!(res.is_ok(), "share {i} should register within capacity");
+            } else {
+                assert!(res.is_err(), "share {i} must fail once capacity reached");
+            }
+        }
+        assert_eq!(local_state.shared_folders.len(), MAX_SHARED_FOLDERS);
+
+        // `llm_advertisements` is strictly bounded to MAX_LLM_ADVERTISEMENTS
+        let (_, base_ad, _) = local_state.advertise_llm_capability().unwrap();
+        local_state.llm_advertisements.clear();
+        for i in 0..(MAX_LLM_ADVERTISEMENTS + 32) {
+            let mut ad = base_ad.clone();
+            ad.node_id = format!("peer-node-{i}");
+            let accepted = local_state.insert_llm_advertisement_bounded(ad);
+            if i < MAX_LLM_ADVERTISEMENTS {
+                assert!(accepted);
+            } else {
+                assert!(!accepted);
+            }
+        }
+        assert_eq!(local_state.llm_advertisements.len(), MAX_LLM_ADVERTISEMENTS);
+    }
+
+    #[tokio::test]
+    async fn async_udp_folder_share_announce_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sample_dir = tmp.path().join("legit_async");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        let mut forged = SharedFolderManifest::from_directory(
+            &sample_dir,
+            Some("async_pwn"),
+            9,
+            "attacker",
+            "10.0.0.9:8423",
+            999,
+        )
+        .unwrap();
+        forged.host_path = "/".to_string();
+        forged.locally_registered = true;
+
+        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let coord = AsyncMemnetCoordinator::new(MemnetNodeState::default(), 4);
+        let coord_cl = coord.clone();
+        let bind_str = addr.to_string();
+        let task = tokio::spawn(async move {
+            coord_cl
+                .serve_udp_responder_async(&bind_str, Some(1))
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pkt = MemnetPayload::FolderShareAnnounce(forged)
+            .into_raw_packet(vec![0xF1])
+            .unwrap();
+        client.send_to(&pkt.to_wire_bytes(), addr).await.unwrap();
+
+        let handled = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handled, 1);
+
+        let snapshot = coord.snapshot().await;
+        assert!(!snapshot.shared_folders.contains_key("async_pwn"));
     }
 }

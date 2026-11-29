@@ -845,12 +845,76 @@ async fn check_for_mcp_updates() -> Value {
     }
 }
 
-/// Check if a path is allowed based on security configuration
+/// Canonicalize a path for security policy evaluation:
+/// - Existing paths are canonicalized via `std::fs::canonicalize` (resolving all symlinks and `..`).
+/// - Dangling symlinks fail closed (`None`) so they cannot bypass policy.
+/// - Non-existent paths canonicalize their deepest existing ancestor and re-append only
+///   `Component::Normal` trailing segments (rejecting any `..` traversal in the missing tail).
+fn canonicalize_for_policy(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Some(canon);
+    }
+
+    // Dangling symlink: symlink_metadata succeeds while canonicalize failed -> fail closed.
+    if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+
+    // Walk up ancestors collecting only normal trailing segments; reject `..` in non-existent tail.
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        let name = cur.file_name()?;
+        // Reject parent-dir traversal segments in the unresolved tail.
+        let mut comps = Path::new(name).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {}
+            _ => return None,
+        }
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        // If parent is a dangling symlink, fail closed.
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+        cur = parent;
+    }
+}
+
+/// Check if a path is allowed based on security configuration.
+/// Canonicalizes both the target path and configured allow/block roots to prevent
+/// symlink escapes and `..` traversal bypasses.
 pub fn is_path_allowed(path: &Path, config: &McpConfig) -> bool {
-    // Check blocked paths first
+    let Some(canon_path) = canonicalize_for_policy(path) else {
+        return false;
+    };
+
+    // Check blocked paths first (match both canonicalized and raw configured roots)
     for blocked in &config.blocked_paths {
-        if path.starts_with(blocked) {
+        if canon_path.starts_with(blocked) {
             return false;
+        }
+        if let Some(blocked_canon) = canonicalize_for_policy(blocked) {
+            if canon_path.starts_with(&blocked_canon) {
+                return false;
+            }
         }
     }
 
@@ -859,9 +923,10 @@ pub fn is_path_allowed(path: &Path, config: &McpConfig) -> bool {
         return true;
     }
 
-    // Otherwise, check if path is under an allowed path
+    // Otherwise, check if canonical path is under a canonical allowed path
     for allowed in &config.allowed_paths {
-        if path.starts_with(allowed) {
+        let allowed_canon = canonicalize_for_policy(allowed).unwrap_or_else(|| allowed.clone());
+        if canon_path.starts_with(&allowed_canon) {
             return true;
         }
     }
@@ -1141,5 +1206,63 @@ mod tests {
             llama_turn2_json["kv_prefix_cache"]["fork_mode"],
             "seq_cp_branch_fork"
         );
+    }
+
+    #[test]
+    fn is_path_allowed_blocks_symlink_escape_and_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_file = allowed_dir.join("ok.txt");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&inside_file, "ok").unwrap();
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let config = McpConfig {
+            allowed_paths: vec![allowed_dir.clone()],
+            blocked_paths: vec![PathBuf::from("/etc"), PathBuf::from("/proc")],
+            ..McpConfig::default()
+        };
+
+        // Legitimate existing & non-existent files inside allowed_dir pass
+        assert!(is_path_allowed(&inside_file, &config));
+        assert!(is_path_allowed(&allowed_dir.join("new_file.txt"), &config));
+
+        // Direct outside path and `..` traversal denied
+        assert!(!is_path_allowed(&outside_file, &config));
+        assert!(!is_path_allowed(
+            &allowed_dir.join("../outside/secret.txt"),
+            &config
+        ));
+        assert!(!is_path_allowed(
+            &allowed_dir.join("missing/../../outside/secret.txt"),
+            &config
+        ));
+
+        #[cfg(unix)]
+        {
+            // Escaping symlink inside allowed_dir pointing outside MUST be denied
+            let escape_link = allowed_dir.join("escape_link.txt");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            assert!(!is_path_allowed(&escape_link, &config));
+
+            // Dangling symlink inside allowed_dir MUST fail closed
+            let dangling_link = allowed_dir.join("dangling_link.txt");
+            std::os::unix::fs::symlink(outside_dir.join("missing.txt"), &dangling_link).unwrap();
+            assert!(!is_path_allowed(&dangling_link, &config));
+
+            // Symlink to blocked `/etc` MUST be denied even when allowed_paths is empty
+            let etc_link = allowed_dir.join("etc_link");
+            std::os::unix::fs::symlink("/etc", &etc_link).unwrap();
+            let block_only_cfg = McpConfig {
+                allowed_paths: vec![],
+                blocked_paths: vec![PathBuf::from("/etc")],
+                ..McpConfig::default()
+            };
+            assert!(!is_path_allowed(&etc_link.join("hosts"), &block_only_cfg));
+        }
     }
 }
