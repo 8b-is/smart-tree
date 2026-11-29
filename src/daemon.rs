@@ -263,21 +263,167 @@ pub fn is_trusted_internal_lan_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Auth middleware: validates Bearer token for HTTPS port 28443 (always) and for
-/// untrusted public WAN origins on HTTP port 28428.
+/// Returns `true` strictly if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback();
+            }
+            v6.is_loopback()
+        }
+    }
+}
+
+/// Validates that a `Host` header value refers strictly to a loopback host
+/// (`localhost`, `127.0.0.0/8`, or `[::1]`, with an optional valid numeric port).
+/// Prevents DNS-rebinding attacks against loopback-bound services.
+pub fn is_valid_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr_part, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        if !v6.is_loopback() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        return tail
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+
+    let (name, port_opt) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| v4.is_loopback())
+}
+
+/// Validates that an HTTP `Origin` header refers strictly to an `http://` or `https://`
+/// loopback origin (rejecting `null`, external domains, and path/userinfo tricks).
+pub fn is_valid_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let authority = if let Some(rest) = origin.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        rest
+    } else {
+        return false;
+    };
+    if authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return false;
+    }
+    is_valid_loopback_host(authority)
+}
+
+/// Enforces strict loopback `Host` and `Origin` validation to block DNS-rebinding
+/// and cross-origin browser attacks against loopback requests.
+fn validate_loopback_dns_rebinding(
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    if let Some(host_val) = headers.get(axum::http::header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return Err((StatusCode::FORBIDDEN, "Invalid Host header encoding"));
+        };
+        if !is_valid_loopback_host(host_str) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "DNS rebinding blocked: non-loopback Host header",
+            ));
+        }
+    }
+
+    if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
+        let Ok(origin_str) = origin_val.to_str() else {
+            return Err((StatusCode::FORBIDDEN, "Invalid Origin header encoding"));
+        };
+        if !is_valid_loopback_origin(origin_str) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Cross-origin request blocked: non-loopback Origin header",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Auth middleware: validates Bearer/Cookie token for HTTPS port 28443 (always) and for
+/// all non-loopback peers on HTTP port 28428, while enforcing loopback DNS-rebinding guards.
 ///
+/// - Query-string `?token=` credentials are ALWAYS rejected (prevents log/Referer/history leaks).
 /// - On port 28443 (`require_token_always == true`), ONLY `/health` and
 ///   `/quantssl/ca.crt` are public; EVERY other route requires a valid Bearer
-///   token (`Authorization: Bearer <token>`, `?token=<token>`, or
-///   `Cookie: st_daemon_token=<token>`), regardless of peer IP.
+///   token (`Authorization: Bearer <token>` or `Cookie: st_daemon_token=<token>`),
+///   regardless of peer IP.
 /// - On port 28428 (`require_token_always == false`), `/health` and `/quantssl/*`
-///   are public; localhost and internal safe LAN peers are trusted without a token,
-///   while public WAN connections require a valid Bearer token.
+///   are public (subject to loopback Host/Origin checks); loopback peers are trusted
+///   only after passing strict `Host` & `Origin` validation, while ALL non-loopback
+///   peers (including RFC1918 LAN, Tailscale, link-local, and WAN) require a valid
+///   Bearer/Cookie token.
 async fn auth_middleware(
     State(state): State<AuthState>,
     req: Request,
     next: Next,
 ) -> axum::response::Response {
+    // Never accept query-string `?token=` credentials (leaks in logs/Referer/history).
+    if let Some(q) = req.uri().query() {
+        if q.split('&').any(|pair| pair.starts_with("token=")) {
+            return unauthorized_response(
+                "Query-string token credentials are not allowed; use Authorization: Bearer header",
+            );
+        }
+    }
+
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| is_loopback_ip(ci.0.ip()));
+
+    let forwarded_non_loopback = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|xff| xff.split(',').next())
+        .and_then(|first| first.trim().parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| !is_loopback_ip(ip));
+
+    let serving_loopback = !state.require_token_always
+        && (!state.allow_external || (!forwarded_non_loopback && peer_is_loopback == Some(true)));
+
+    // Enforce strict loopback Host & Origin DNS-rebinding validation when serving loopback requests.
+    if serving_loopback {
+        if let Err(err) = validate_loopback_dns_rebinding(req.headers()) {
+            return err.into_response();
+        }
+    }
+
     let path = req.uri().path();
     if path == "/health" || path == "/quantssl/ca.crt" {
         return next.run(req).await;
@@ -286,29 +432,9 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    if !state.require_token_always {
-        // Localhost-only bind: loopback is trusted by definition.
-        if !state.allow_external {
-            return next.run(req).await;
-        }
-
-        // Check if peer IP from ConnectInfo is loopback or internal safe LAN
-        let peer_is_lan = req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|ci| is_trusted_internal_lan_ip(ci.0.ip()));
-
-        let forwarded_untrusted = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|xff| xff.split(',').next())
-            .and_then(|first| first.trim().parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| !is_trusted_internal_lan_ip(ip));
-
-        if !forwarded_untrusted && peer_is_lan == Some(true) {
-            return next.run(req).await;
-        }
+    // Localhost-only bind or verified loopback peer on HTTP :28428: trusted after Host/Origin validation.
+    if serving_loopback {
+        return next.run(req).await;
     }
 
     // 1. Check `Authorization: Bearer <token>` header (constant-time SHA-256 comparison).
@@ -326,34 +452,7 @@ async fn auth_middleware(
         }
     }
 
-    // 2. Check `?token=<token>` query parameter for browser convenience; when valid,
-    //    set an HttpOnly SameSite=Strict cookie so subsequent page loads/links work.
-    if let Some(q) = req.uri().query() {
-        for pair in q.split('&') {
-            if let Some(provided) = pair.strip_prefix("token=") {
-                let provided = provided.to_string();
-                if state.matches_any(&provided) {
-                    let mut resp = next.run(req).await;
-                    let secure = if state.require_token_always {
-                        "; Secure"
-                    } else {
-                        ""
-                    };
-                    if let Ok(cookie_val) = axum::http::HeaderValue::from_str(&format!(
-                        "st_daemon_token={provided}; Path=/; HttpOnly; SameSite=Strict{secure}"
-                    )) {
-                        resp.headers_mut()
-                            .append(axum::http::header::SET_COOKIE, cookie_val);
-                    }
-                    return resp;
-                } else {
-                    return unauthorized_response("Invalid token");
-                }
-            }
-        }
-    }
-
-    // 3. Check `Cookie: st_daemon_token=<token>` (set after browser `?token=` sign-in).
+    // 2. Check `Cookie: st_daemon_token=<token>`.
     if let Some(cookie_tok) = extract_daemon_token_cookie(req.headers()) {
         if state.matches_any(&cookie_tok) {
             return next.run(req).await;
@@ -375,7 +474,7 @@ pub struct DaemonConfig {
     pub orchestrator_url: Option<String>,
     /// Enable credit tracking
     pub enable_credits: bool,
-    /// Allow connections from external/LAN hosts (default: true, public internally on LAN)
+    /// Allow connections from external/LAN hosts (default: false — loopback 127.0.0.1 only)
     pub allow_external: bool,
 }
 
@@ -386,7 +485,7 @@ impl Default for DaemonConfig {
             watch_paths: vec![],
             orchestrator_url: Some("wss://gpu.foken.ai/api/credits".to_string()),
             enable_credits: true,
-            allow_external: true,
+            allow_external: false,
         }
     }
 }
@@ -891,10 +990,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     println!("Smart Tree Daemon listening on http://{}", addr);
     if config.allow_external {
         println!(
-            "  🌐 Public internally on LAN: localhost + RFC1918/Link-Local/Tailscale trusted without token"
+            "  🔐 External bind enabled: non-loopback peers require Authorization: Bearer <token>"
         );
     } else {
-        println!("  🔒 Bound to localhost only: MCP + dashboard need no token");
+        println!("  🔒 Bound to localhost only (127.0.0.1): strict loopback Host/Origin enforced");
     }
     if let Some(ref qssl) = quantssl_info {
         println!(
@@ -937,7 +1036,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     // Spawn native pure-Rust QuantSSL TLS 1.3/1.2 HTTPS server directly on :28443
-    // with mandatory Bearer token authentication (replaces insecure raw TCP proxy).
+    // with mandatory Bearer token authentication (bound to `bind_addr`, loopback by default).
     let (https_stop_tx, https_stop_rx) = oneshot::channel::<()>();
     let https_handle = if let Some(ref qssl) = quantssl_info {
         let https_addr = SocketAddr::from((bind_addr, https_port));
@@ -5759,22 +5858,13 @@ mod memory_api_tests {
             StatusCode::OK
         );
 
-        // Valid ?token= query accepted and sets HttpOnly Secure SameSite=Strict cookie.
+        // Query-string ?token= MUST be rejected (prevents log/history credential leaks).
         let q_resp = client
             .get(format!("{base}/info?token=st_28443_secret"))
             .send()
             .await
             .unwrap();
-        assert_eq!(q_resp.status(), StatusCode::OK);
-        let set_cookie = q_resp
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(set_cookie.contains("st_daemon_token=st_28443_secret"));
-        assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("Secure"));
+        assert_eq!(q_resp.status(), StatusCode::UNAUTHORIZED);
 
         // Valid cookie accepted; invalid cookie rejected.
         assert_eq!(
@@ -5800,5 +5890,145 @@ mod memory_api_tests {
 
         let _ = stop_tx.send(());
         let _ = handle.await;
+    }
+
+    #[test]
+    fn daemon_config_defaults_to_loopback_only() {
+        assert!(!DaemonConfig::default().allow_external);
+        assert!(!crate::config::DaemonConfig::default().allow_external);
+    }
+
+    #[test]
+    fn loopback_host_and_origin_validation_blocks_dns_rebinding() {
+        // Valid loopback hosts
+        assert!(is_valid_loopback_host("localhost"));
+        assert!(is_valid_loopback_host("localhost:28428"));
+        assert!(is_valid_loopback_host("127.0.0.1"));
+        assert!(is_valid_loopback_host("127.0.0.1:28428"));
+        assert!(is_valid_loopback_host("[::1]"));
+        assert!(is_valid_loopback_host("[::1]:28428"));
+
+        // Invalid / DNS-rebinding hosts
+        assert!(!is_valid_loopback_host(""));
+        assert!(!is_valid_loopback_host("evil.com"));
+        assert!(!is_valid_loopback_host("evil.com:28428"));
+        assert!(!is_valid_loopback_host("localhost.evil.com"));
+        assert!(!is_valid_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_valid_loopback_host("192.168.1.10:28428"));
+        assert!(!is_valid_loopback_host("[::2]:28428"));
+
+        // Valid loopback origins
+        assert!(is_valid_loopback_origin("http://localhost:28428"));
+        assert!(is_valid_loopback_origin("https://127.0.0.1:28443"));
+        assert!(is_valid_loopback_origin("http://[::1]:28428"));
+
+        // Invalid origins
+        assert!(!is_valid_loopback_origin("null"));
+        assert!(!is_valid_loopback_origin("https://evil.com"));
+        assert!(!is_valid_loopback_origin("http://evil.com:28428"));
+        assert!(!is_valid_loopback_origin("http://localhost@evil.com"));
+        assert!(!is_valid_loopback_origin("javascript:alert(1)"));
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_blocks_rebinding_query_tokens_and_lan_bypass() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let make_app = |allow_external: bool| {
+            Router::new()
+                .route("/mcp", get(|| async { "mcp-ok" }))
+                .layer(middleware::from_fn_with_state(
+                    AuthState::new(vec!["st_secret_token".to_string()], allow_external),
+                    auth_middleware,
+                ))
+        };
+
+        // 1. Loopback request with evil.com Host header -> 403 FORBIDDEN
+        let mut req = HttpRequest::builder()
+            .uri("/mcp")
+            .header("host", "evil.com:28428")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let resp = make_app(false).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Loopback request with evil.com Origin header -> 403 FORBIDDEN
+        let mut req = HttpRequest::builder()
+            .uri("/mcp")
+            .header("host", "127.0.0.1:28428")
+            .header("origin", "https://evil.com")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let resp = make_app(false).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. RFC1918 LAN peer without Bearer token when allow_external=true -> 401 UNAUTHORIZED
+        let mut req = HttpRequest::builder()
+            .uri("/mcp")
+            .header("host", "192.168.1.50:28428")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 50],
+                54321,
+            ))));
+        let resp = make_app(true).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Tailscale CGNAT peer without Bearer token -> 401 UNAUTHORIZED
+        let mut req = HttpRequest::builder()
+            .uri("/mcp")
+            .header("host", "100.64.0.5:28428")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [100, 64, 0, 5],
+                54321,
+            ))));
+        let resp = make_app(true).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Query-string ?token= credential MUST be rejected -> 401 UNAUTHORIZED
+        let mut req = HttpRequest::builder()
+            .uri("/mcp?token=st_secret_token")
+            .header("host", "192.168.1.50:28428")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 50],
+                54321,
+            ))));
+        let resp = make_app(true).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Valid Authorization: Bearer header from non-loopback peer -> 200 OK
+        let mut req = HttpRequest::builder()
+            .uri("/mcp")
+            .header("host", "192.168.1.50:28428")
+            .header("authorization", "Bearer st_secret_token")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 50],
+                54321,
+            ))));
+        let resp = make_app(true).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

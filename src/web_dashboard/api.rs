@@ -93,6 +93,124 @@ fn get_git_branch(cwd: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Maximum file size served by web dashboard read/markdown endpoints (1 MiB).
+const MAX_WEB_FILE_READ_BYTES: u64 = 1_000_000;
+
+/// Resolve `requested` relative to `base` and enforce strict canonicalized containment
+/// inside `base` (blocking `../` traversal, external absolute paths, and symlink escapes).
+/// When `allow_nonexistent_leaf` is `true` (used by `write_file`), resolves the deepest
+/// existing ancestor and validates that all trailing components are normal (no `..` or
+/// dangling symlinks).
+pub fn resolve_contained_path(
+    base: &std::path::Path,
+    requested: &str,
+    allow_nonexistent_leaf: bool,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let base_canon = base.canonicalize().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Workspace root inaccessible: {}", e),
+        )
+    })?;
+
+    let req_path = std::path::Path::new(requested);
+    let candidate = if req_path.is_absolute() {
+        req_path.to_path_buf()
+    } else {
+        base_canon.join(req_path)
+    };
+
+    if !allow_nonexistent_leaf {
+        let target_canon = candidate
+            .canonicalize()
+            .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?;
+        if !target_canon.starts_with(&base_canon) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path outside workspace root denied".to_string(),
+            ));
+        }
+        return Ok(target_canon);
+    }
+
+    // For writes: if the target already exists, canonicalize directly and check containment.
+    if candidate.exists() {
+        let target_canon = candidate
+            .canonicalize()
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid path: {}", e)))?;
+        if !target_canon.starts_with(&base_canon) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path outside workspace root denied".to_string(),
+            ));
+        }
+        return Ok(target_canon);
+    }
+
+    // Reject dangling symlinks at the target path so writes cannot escape via symlink creation.
+    if candidate.symlink_metadata().is_ok() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Writing through dangling symlink denied".to_string(),
+        ));
+    }
+
+    // Walk up to the deepest existing ancestor, collecting trailing path components.
+    let mut current = candidate.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !current.exists() {
+        if current.symlink_metadata().is_ok() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path contains dangling symlink".to_string(),
+            ));
+        }
+        let Some(name) = current.file_name() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path outside workspace root denied".to_string(),
+            ));
+        };
+        if name == ".." || name == "." {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path traversal in nonexistent path denied".to_string(),
+            ));
+        }
+        suffix.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path outside workspace root denied".to_string(),
+            ));
+        };
+        current = parent;
+    }
+
+    let mut resolved = current.canonicalize().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid parent path: {}", e),
+        )
+    })?;
+    if !resolved.starts_with(&base_canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path outside workspace root denied".to_string(),
+        ));
+    }
+    for comp in suffix.into_iter().rev() {
+        resolved.push(comp);
+    }
+    if !resolved.starts_with(&base_canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path outside workspace root denied".to_string(),
+        ));
+    }
+    Ok(resolved)
+}
+
 /// List files in a directory
 pub async fn list_files(
     State(state): State<SharedState>,
@@ -104,20 +222,11 @@ pub async fn list_files(
     };
 
     let path = match &query.path {
-        Some(p) => {
-            let requested = PathBuf::from(p);
-            if requested.is_absolute() {
-                requested
-            } else {
-                base_path.join(requested)
-            }
-        }
-        None => base_path,
+        Some(p) => resolve_contained_path(&base_path, p, false)?,
+        None => base_path
+            .canonicalize()
+            .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?,
     };
-
-    let path = path
-        .canonicalize()
-        .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?;
 
     let mut entries = Vec::new();
 
@@ -168,16 +277,22 @@ pub async fn list_files(
 
 /// Read file content
 pub async fn read_file(
+    State(state): State<SharedState>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<FileContent>, (StatusCode, String)> {
-    let path = query.path.ok_or_else(|| {
+    let requested = query.path.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "Missing path parameter".to_string(),
         )
     })?;
 
-    let path = PathBuf::from(&path);
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_contained_path(&base_path, &requested, false)?;
 
     let metadata = fs::metadata(&path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {}", e)))?;
@@ -193,7 +308,7 @@ pub async fn read_file(
 
     let content = if is_binary {
         "[Binary file]".to_string()
-    } else if size > 1_000_000 {
+    } else if size > MAX_WEB_FILE_READ_BYTES {
         "[File too large to display]".to_string()
     } else {
         fs::read_to_string(&path).map_err(|e| {
@@ -217,9 +332,15 @@ pub async fn read_file(
 
 /// Write file content
 pub async fn write_file(
+    State(state): State<SharedState>,
     Json(request): Json<WriteFileRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let path = PathBuf::from(&request.path);
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_contained_path(&base_path, &request.path, true)?;
 
     fs::write(&path, &request.content).map_err(|e| {
         (
@@ -242,8 +363,10 @@ pub async fn get_tree(
     };
 
     let path = match &query.path {
-        Some(p) => PathBuf::from(p),
-        None => base_path,
+        Some(p) => resolve_contained_path(&base_path, p, false)?,
+        None => base_path
+            .canonicalize()
+            .map_err(|e| (StatusCode::NOT_FOUND, format!("Path not found: {}", e)))?,
     };
 
     let depth = query.depth.unwrap_or(3);
@@ -320,14 +443,33 @@ fn collect_tree(
 
 /// Render markdown to HTML
 pub async fn render_markdown(
+    State(state): State<SharedState>,
     Query(query): Query<PathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let path = query.path.ok_or_else(|| {
+    let requested = query.path.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "Missing path parameter".to_string(),
         )
     })?;
+
+    let base_path = {
+        let s = state.read().await;
+        s.cwd.clone()
+    };
+
+    let path = resolve_contained_path(&base_path, &requested, false)?;
+    let metadata = fs::metadata(&path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {}", e)))?;
+    if metadata.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "Path is a directory".to_string()));
+    }
+    if metadata.len() > MAX_WEB_FILE_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Markdown file exceeds maximum display size".to_string(),
+        ));
+    }
 
     let content = fs::read_to_string(&path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {}", e)))?;
@@ -905,4 +1047,68 @@ pub async fn get_flow_feed(
 ) -> Json<crate::flow_broadcaster::FlowFeedResponse> {
     let cwd = state.read().await.cwd.clone();
     Json(crate::flow_broadcaster::build_flow_feed(cwd.as_path()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_contained_path_rejects_traversal_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let inside_file = root.path().join("notes.md");
+        fs::write(&inside_file, "# hello").unwrap();
+
+        let secret_file = outside.path().join("secret.txt");
+        fs::write(&secret_file, "top-secret").unwrap();
+
+        // Valid relative file inside root
+        let ok = resolve_contained_path(root.path(), "notes.md", false).unwrap();
+        assert_eq!(ok, inside_file.canonicalize().unwrap());
+
+        // Valid new file write inside root
+        let ok_new = resolve_contained_path(root.path(), "sub/new.txt", true).unwrap();
+        assert!(ok_new.starts_with(root.path().canonicalize().unwrap()));
+
+        // Reject ../ traversal for reads
+        let err = resolve_contained_path(root.path(), "../secret.txt", false).unwrap_err();
+        assert!(err.0 == StatusCode::FORBIDDEN || err.0 == StatusCode::NOT_FOUND);
+
+        // Reject absolute path outside root for reads & writes
+        let err_abs_read =
+            resolve_contained_path(root.path(), secret_file.to_str().unwrap(), false).unwrap_err();
+        assert_eq!(err_abs_read.0, StatusCode::FORBIDDEN);
+        let err_abs_write =
+            resolve_contained_path(root.path(), secret_file.to_str().unwrap(), true).unwrap_err();
+        assert_eq!(err_abs_write.0, StatusCode::FORBIDDEN);
+
+        // Reject ../ traversal on nonexistent write target
+        let err_write_trav =
+            resolve_contained_path(root.path(), "nonexistent/../../escape.txt", true).unwrap_err();
+        assert_eq!(err_write_trav.0, StatusCode::FORBIDDEN);
+
+        // Reject symlink inside root pointing outside root
+        #[cfg(unix)]
+        {
+            let link_path = root.path().join("escape_link");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+
+            let err_sym_read =
+                resolve_contained_path(root.path(), "escape_link", false).unwrap_err();
+            assert_eq!(err_sym_read.0, StatusCode::FORBIDDEN);
+
+            let err_sym_write =
+                resolve_contained_path(root.path(), "escape_link", true).unwrap_err();
+            assert_eq!(err_sym_write.0, StatusCode::FORBIDDEN);
+
+            // Reject dangling symlink pointing outside root
+            let dangling_link = root.path().join("dangling_escape");
+            std::os::unix::fs::symlink(outside.path().join("new_pwn.txt"), &dangling_link).unwrap();
+            let err_dangling =
+                resolve_contained_path(root.path(), "dangling_escape", true).unwrap_err();
+            assert_eq!(err_dangling.0, StatusCode::FORBIDDEN);
+        }
+    }
 }
