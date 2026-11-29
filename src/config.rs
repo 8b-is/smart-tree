@@ -572,7 +572,7 @@ impl Default for DaemonConfig {
         Self {
             port: 28428,
             auto_start: false,
-            allow_external: true,
+            allow_external: false,
         }
     }
 }

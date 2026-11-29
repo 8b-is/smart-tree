@@ -78,6 +78,18 @@ pub async fn start_proxy_server(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Constant-time token comparison using SHA-256 digests + byte XOR fold.
+fn ct_token_matches(expected: &str, provided: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let ha = Sha256::digest(expected.as_bytes());
+    let hb = Sha256::digest(provided.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && expected.len() == provided.len()
+}
+
 /// Bearer-token middleware. No-op when ST_PROXY_API_KEY is unset.
 async fn bearer_auth(req: Request<axum::body::Body>, next: Next) -> Response {
     let Ok(expected) = std::env::var("ST_PROXY_API_KEY") else {
@@ -92,7 +104,7 @@ async fn bearer_auth(req: Request<axum::body::Body>, next: Next) -> Response {
         .map(|s| s.trim().to_string());
 
     match provided {
-        Some(token) if token == expected => next.run(req).await,
+        Some(token) if ct_token_matches(&expected, &token) => next.run(req).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             Json(OpenAiErrorResponse {
@@ -104,6 +116,50 @@ async fn bearer_auth(req: Request<axum::body::Body>, next: Next) -> Response {
             }),
         )
             .into_response(),
+    }
+}
+
+/// Authorizes arbitrary `custom_source` compile-and-exec on `POST /v1/capsela/asm-exec`.
+/// DENIED by default unless BOTH:
+/// 1. `ST_ALLOW_CAPSELA_CUSTOM_ASM` is explicitly set to `"1"` or `"true"`, AND
+/// 2. `ST_PROXY_API_KEY` is configured and matched via constant-time `Authorization: Bearer` header.
+pub fn authorize_capsela_custom_source(
+    headers: &axum::http::HeaderMap,
+    opt_in_env: Option<&str>,
+    expected_api_key: Option<&str>,
+) -> Result<(), (StatusCode, &'static str)> {
+    let opted_in = opt_in_env
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+    if !opted_in {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "custom_source compile-and-exec is disabled by default; set ST_ALLOW_CAPSELA_CUSTOM_ASM=1 and ST_PROXY_API_KEY",
+        ));
+    }
+
+    let Some(expected) = expected_api_key.filter(|k| !k.is_empty()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "custom_source compile-and-exec requires ST_PROXY_API_KEY bearer authentication",
+        ));
+    };
+
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+
+    match provided {
+        Some(token) if ct_token_matches(expected, token) => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token for custom_source execution",
+        )),
     }
 }
 
@@ -293,13 +349,26 @@ async fn dealers_choice_endpoint(State(proxy): State<SharedProxy>) -> Response {
 }
 
 /// POST /v1/capsela/asm-exec — Compiles, disassembles, and executes a complete freestanding `#![no_std] #![no_main]` Capsela ASM program.
-async fn capsela_asm_exec_endpoint(Json(payload): Json<serde_json::Value>) -> Response {
+async fn capsela_asm_exec_endpoint(
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
     let query = payload
         .get("query")
         .or_else(|| payload.get("name"))
         .and_then(|v| v.as_str())
         .unwrap_or("capsela-zeno-sun-arcade");
     let custom_source = payload.get("source_code").and_then(|v| v.as_str());
+
+    if custom_source.is_some() {
+        let opt_in = std::env::var("ST_ALLOW_CAPSELA_CUSTOM_ASM").ok();
+        let api_key = std::env::var("ST_PROXY_API_KEY").ok();
+        if let Err((status, msg)) =
+            authorize_capsela_custom_source(&headers, opt_in.as_deref(), api_key.as_deref())
+        {
+            return (status, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response();
+        }
+    }
     let capsules_list: Vec<String> = payload
         .get("capsules")
         .and_then(|v| v.as_array())
@@ -489,5 +558,42 @@ mod tests {
         assert_eq!(yrs.len(), 5);
         assert_eq!(yrs[0]["arr_cents"], 179_685_000u64);
         assert_eq!(yrs[4]["arr_cents"], 8_970_750_000u64);
+    }
+
+    #[test]
+    fn capsela_asm_exec_denies_unauth_custom_source_by_default() {
+        let empty_headers = axum::http::HeaderMap::new();
+
+        // 1. Denied by default when opt-in env is unset
+        let err = authorize_capsela_custom_source(&empty_headers, None, Some("secret"))
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 2. Denied when opt-in env is set but ST_PROXY_API_KEY is unset
+        let err = authorize_capsela_custom_source(&empty_headers, Some("1"), None).unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 3. Denied when Bearer header is missing
+        let err =
+            authorize_capsela_custom_source(&empty_headers, Some("1"), Some("secret")).unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // 4. Denied when Bearer token is wrong
+        let mut bad_headers = axum::http::HeaderMap::new();
+        bad_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer wrong-key".parse().unwrap(),
+        );
+        let err =
+            authorize_capsela_custom_source(&bad_headers, Some("1"), Some("secret")).unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // 5. Allowed ONLY when opted in AND constant-time Bearer token matches
+        let mut good_headers = axum::http::HeaderMap::new();
+        good_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret".parse().unwrap(),
+        );
+        assert!(authorize_capsela_custom_source(&good_headers, Some("1"), Some("secret")).is_ok());
     }
 }

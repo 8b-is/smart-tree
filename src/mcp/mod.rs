@@ -845,11 +845,87 @@ async fn check_for_mcp_updates() -> Value {
     }
 }
 
+/// Canonicalize `path` if it exists, or resolve its deepest existing ancestor
+/// (following dangling symlinks up to a bounded depth and normalizing `..` components)
+/// so symlinks and traversal segments cannot bypass `blocked_paths` or escape `allowed_paths`.
+fn canonicalize_or_deepest_ancestor(path: &Path) -> PathBuf {
+    canonicalize_or_deepest_ancestor_inner(path, 0)
+}
+
+fn canonicalize_or_deepest_ancestor_inner(path: &Path, depth: usize) -> PathBuf {
+    if depth >= 16 {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+
+    // If the leaf itself is a dangling symlink, resolve its link target and recurse.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(path) {
+                let next = if target.is_absolute() {
+                    target
+                } else {
+                    path.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+                return canonicalize_or_deepest_ancestor_inner(&next, depth + 1);
+            }
+        }
+    }
+
+    // Walk up until we reach the deepest existing ancestor (resolving any intermediate symlinks).
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !current.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(&current) {
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(target)
+                    };
+                    for comp in tail.into_iter().rev() {
+                        next.push(comp);
+                    }
+                    return canonicalize_or_deepest_ancestor_inner(&next, depth + 1);
+                }
+            }
+        }
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !current.pop() {
+            break;
+        }
+    }
+
+    let mut base = std::fs::canonicalize(&current).unwrap_or(current);
+    for comp in tail.into_iter().rev() {
+        if comp == ".." {
+            base.pop();
+        } else if comp != "." {
+            base.push(comp);
+        }
+    }
+    base
+}
+
 /// Check if a path is allowed based on security configuration
 pub fn is_path_allowed(path: &Path, config: &McpConfig) -> bool {
-    // Check blocked paths first
+    let resolved = canonicalize_or_deepest_ancestor(path);
+
+    // Check blocked paths first (compare both raw and canonicalized blocked paths for macOS /etc -> /private/etc)
     for blocked in &config.blocked_paths {
-        if path.starts_with(blocked) {
+        let blocked_canon = canonicalize_or_deepest_ancestor(blocked);
+        if resolved.starts_with(blocked) || resolved.starts_with(&blocked_canon) {
             return false;
         }
     }
@@ -859,9 +935,10 @@ pub fn is_path_allowed(path: &Path, config: &McpConfig) -> bool {
         return true;
     }
 
-    // Otherwise, check if path is under an allowed path
+    // Otherwise, check if canonicalized path is under a canonicalized allowed path
     for allowed in &config.allowed_paths {
-        if path.starts_with(allowed) {
+        let allowed_canon = canonicalize_or_deepest_ancestor(allowed);
+        if resolved.starts_with(&allowed_canon) {
             return true;
         }
     }
@@ -1141,5 +1218,51 @@ mod tests {
             llama_turn2_json["kv_prefix_cache"]["fork_mode"],
             "seq_cp_branch_fork"
         );
+    }
+
+    #[test]
+    fn is_path_allowed_blocks_symlink_escape_to_blocked_and_etc() {
+        let allowed_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+
+        let safe_file = allowed_dir.path().join("safe.txt");
+        std::fs::write(&safe_file, "ok").unwrap();
+
+        let secret_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&secret_file, "nope").unwrap();
+
+        let config = McpConfig {
+            allowed_paths: vec![allowed_dir.path().to_path_buf()],
+            blocked_paths: vec![PathBuf::from("/etc"), outside_dir.path().to_path_buf()],
+            ..McpConfig::default()
+        };
+
+        assert!(is_path_allowed(&safe_file, &config));
+        assert!(is_path_allowed(&allowed_dir.path().join("new_file.txt"), &config));
+
+        // Direct traversal outside allowed_paths must be rejected
+        assert!(!is_path_allowed(
+            &allowed_dir.path().join("..").join("etc").join("passwd"),
+            &config
+        ));
+        assert!(!is_path_allowed(Path::new("/etc/hosts"), &config));
+
+        #[cfg(unix)]
+        {
+            // Symlink inside allowed_paths pointing to /etc/hosts must be blocked
+            let etc_link = allowed_dir.path().join("etc_escape");
+            std::os::unix::fs::symlink("/etc/hosts", &etc_link).unwrap();
+            assert!(!is_path_allowed(&etc_link, &config));
+
+            // Symlink inside allowed_paths pointing to blocked outside_dir must be blocked
+            let outside_link = allowed_dir.path().join("outside_escape");
+            std::os::unix::fs::symlink(&secret_file, &outside_link).unwrap();
+            assert!(!is_path_allowed(&outside_link, &config));
+
+            // Dangling symlink inside allowed_paths pointing into /etc must be blocked
+            let dangling_etc = allowed_dir.path().join("dangling_etc");
+            std::os::unix::fs::symlink("/etc/nonexistent_pwn_target", &dangling_etc).unwrap();
+            assert!(!is_path_allowed(&dangling_etc, &config));
+        }
     }
 }

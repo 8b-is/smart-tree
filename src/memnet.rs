@@ -1963,6 +1963,11 @@ impl MemnetPayload {
     }
 }
 
+/// Upper bounds for UDP-ingested caches to prevent memory/disk DoS from UDP floods.
+pub const MAX_WAVE_QA_CACHE: usize = 512;
+pub const MAX_LLM_ADVERTISEMENTS: usize = 256;
+pub const MAX_REMOTE_SHARED_FOLDERS: usize = 256;
+
 /// Persistent Smart Tree MemNet node state stored at `~/.mem8/memnet/mesh_state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemnetNodeState {
@@ -1970,7 +1975,11 @@ pub struct MemnetNodeState {
     pub node_name: String,
     pub tier: RoutingTier,
     pub routes: Vec<MemnetRouteEntry>,
+    /// Locally configured folder shares served over HTTP (NEVER mutated by untrusted UDP announcements).
     pub shared_folders: BTreeMap<String, SharedFolderManifest>,
+    /// Untrusted remote peer folder share announcements received over UDP (in-memory only, never persisted or served locally).
+    #[serde(skip)]
+    pub remote_shared_folders: BTreeMap<String, SharedFolderManifest>,
     pub wave_qa_cache: Vec<WaveQaPacket>,
     /// Local & neighbor `MEMNET` Node-Graph LLM Capability Advertisements indexed by `node_id`.
     #[serde(default)]
@@ -2032,6 +2041,7 @@ impl Default for MemnetNodeState {
             tier: RoutingTier::TierC,
             routes,
             shared_folders: BTreeMap::new(),
+            remote_shared_folders: BTreeMap::new(),
             wave_qa_cache: Vec::new(),
             llm_advertisements: BTreeMap::new(),
         }
@@ -2123,7 +2133,7 @@ impl MemnetNodeState {
         }
     }
 
-    /// Record or update a `WaveQaPacket` in the node's semantic wave memory.
+    /// Record or update a `WaveQaPacket` in the node's semantic wave memory (bounded by `MAX_WAVE_QA_CACHE`).
     pub fn learn_wave_qa(&mut self, question: &str, answer: &str) -> WaveQaPacket {
         let pkt = WaveQaPacket::new(self.local_address, &self.node_name, question, answer);
         if let Some(existing) = self
@@ -2133,9 +2143,59 @@ impl MemnetNodeState {
         {
             *existing = pkt.clone();
         } else {
-            self.wave_qa_cache.push(pkt.clone());
+            self.record_wave_qa_bounded(pkt.clone());
         }
         pkt
+    }
+
+    /// Insert a `WaveQaPacket` into `wave_qa_cache` while enforcing `MAX_WAVE_QA_CACHE` FIFO cap.
+    /// Returns `true` if inserted (not already present).
+    pub fn record_wave_qa_bounded(&mut self, pkt: WaveQaPacket) -> bool {
+        if self
+            .wave_qa_cache
+            .iter()
+            .any(|e| e.packet_id == pkt.packet_id)
+        {
+            return false;
+        }
+        while self.wave_qa_cache.len() >= MAX_WAVE_QA_CACHE {
+            self.wave_qa_cache.remove(0);
+        }
+        self.wave_qa_cache.push(pkt);
+        true
+    }
+
+    /// Insert an `LlmCapabilityAdvertisement` into `llm_advertisements` while enforcing
+    /// `MAX_LLM_ADVERTISEMENTS` cap (evicting the oldest entry if full).
+    pub fn record_llm_advertisement_bounded(&mut self, ad: LlmCapabilityAdvertisement) {
+        if !self.llm_advertisements.contains_key(&ad.node_id)
+            && self.llm_advertisements.len() >= MAX_LLM_ADVERTISEMENTS
+        {
+            if let Some(oldest_key) = self
+                .llm_advertisements
+                .iter()
+                .min_by_key(|(_, v)| v.timestamp_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.llm_advertisements.remove(&oldest_key);
+            }
+        }
+        self.llm_advertisements.insert(ad.node_id.clone(), ad);
+    }
+
+    /// Record an untrusted remote peer `FolderShareAnnounce` in `remote_shared_folders` ONLY
+    /// (never into local `shared_folders` served over HTTP, never auto-persisted to disk),
+    /// bounded by `MAX_REMOTE_SHARED_FOLDERS`.
+    pub fn record_remote_folder_share(&mut self, manifest: SharedFolderManifest) {
+        let key = format!("{}:{}", manifest.owner_node, manifest.share_name);
+        if !self.remote_shared_folders.contains_key(&key)
+            && self.remote_shared_folders.len() >= MAX_REMOTE_SHARED_FOLDERS
+        {
+            if let Some(first_key) = self.remote_shared_folders.keys().next().cloned() {
+                self.remote_shared_folders.remove(&first_key);
+            }
+        }
+        self.remote_shared_folders.insert(key, manifest);
     }
 
     /// Best-effort non-blocking UDP broadcast of a `MemnetRawPacket` to the local LAN (`:8423` & `:8888`)
@@ -2570,13 +2630,7 @@ impl MemnetNodeState {
                 {
                     let score = pkt.resonance_permille(question);
                     if score >= min_resonance_pm {
-                        if !self
-                            .wave_qa_cache
-                            .iter()
-                            .any(|e| e.packet_id == pkt.packet_id)
-                        {
-                            self.wave_qa_cache.push(pkt.clone());
-                        }
+                        self.record_wave_qa_bounded(pkt.clone());
                         return Some((score, pkt));
                     }
                 }
@@ -2658,23 +2712,17 @@ impl MemnetNodeState {
                     }
                 }
                 MemnetPayload::WaveQaResponse(pkt) => {
-                    if !self
-                        .wave_qa_cache
-                        .iter()
-                        .any(|e| e.packet_id == pkt.packet_id)
-                    {
-                        self.wave_qa_cache.push(pkt);
-                        let _ = self.save();
-                    }
+                    // Bounded in-memory cache; never auto-save untrusted UDP announcements to disk.
+                    self.record_wave_qa_bounded(pkt);
                 }
                 MemnetPayload::FolderShareAnnounce(manifest) => {
-                    self.shared_folders
-                        .insert(manifest.share_name.clone(), manifest);
-                    let _ = self.save();
+                    // Never inject untrusted remote UDP host_path into local `shared_folders`
+                    // served over HTTP, and never auto-save to disk.
+                    self.record_remote_folder_share(manifest);
                 }
                 MemnetPayload::LlmCapabilityAnnounce(ad) => {
-                    self.llm_advertisements.insert(ad.node_id.clone(), ad);
-                    let _ = self.save();
+                    // Bounded in-memory advertisement map; never auto-save untrusted UDP floods.
+                    self.record_llm_advertisement_bounded(ad);
                 }
                 _ => {}
             }
@@ -5721,13 +5769,7 @@ impl AsyncMemnetCoordinator {
                 set.abort_all();
                 {
                     let mut guard = self.state.write().await;
-                    if !guard
-                        .wave_qa_cache
-                        .iter()
-                        .any(|e| e.packet_id == pkt.packet_id)
-                    {
-                        guard.wave_qa_cache.push(pkt.clone());
-                    }
+                    guard.record_wave_qa_bounded(pkt.clone());
                 }
                 let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
                 let _ = self.epoch_tx.send(next_epoch);
@@ -5832,16 +5874,7 @@ impl AsyncMemnetCoordinator {
                 MemnetPayload::WaveQaResponse(pkt) => {
                     let inserted = {
                         let mut guard = self.state.write().await;
-                        if !guard
-                            .wave_qa_cache
-                            .iter()
-                            .any(|e| e.packet_id == pkt.packet_id)
-                        {
-                            guard.wave_qa_cache.push(pkt.clone());
-                            true
-                        } else {
-                            false
-                        }
+                        guard.record_wave_qa_bounded(pkt.clone())
                     };
                     if inserted {
                         let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
@@ -5852,9 +5885,8 @@ impl AsyncMemnetCoordinator {
                 MemnetPayload::FolderShareAnnounce(manifest) => {
                     {
                         let mut guard = self.state.write().await;
-                        guard
-                            .shared_folders
-                            .insert(manifest.share_name.clone(), manifest.clone());
+                        // Keep untrusted UDP share announcements strictly separate from local `shared_folders`.
+                        guard.record_remote_folder_share(manifest.clone());
                     }
                     let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
                     let _ = self.epoch_tx.send(next_epoch);
@@ -5865,9 +5897,7 @@ impl AsyncMemnetCoordinator {
                 MemnetPayload::LlmCapabilityAnnounce(ad) => {
                     {
                         let mut guard = self.state.write().await;
-                        guard
-                            .llm_advertisements
-                            .insert(ad.node_id.clone(), ad.clone());
+                        guard.record_llm_advertisement_bounded(ad.clone());
                     }
                     let next_epoch = (*self.epoch_rx.borrow()).wrapping_add(1);
                     let _ = self.epoch_tx.send(next_epoch);
@@ -6276,5 +6306,103 @@ mod tests {
             .expect("server task should shut down promptly")
             .expect("server task join");
         assert_eq!(handled, 1);
+    }
+
+    #[tokio::test]
+    async fn udp_folder_share_announce_cannot_inject_local_shared_folders() {
+        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let server_coord = AsyncMemnetCoordinator::new(MemnetNodeState::default(), 4);
+        let bind_str = server_addr.to_string();
+        let server_cl = server_coord.clone();
+        let server_task = tokio::spawn(async move {
+            server_cl
+                .serve_udp_responder_async(&bind_str, Some(1))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut forged = SharedFolderManifest::from_directory(
+            tmp.path(),
+            Some("pwn-etc"),
+            99,
+            "attacker-peer",
+            "10.0.0.99:8423",
+            1024,
+        )
+        .unwrap();
+        forged.host_path = "/etc".to_string();
+
+        let raw = MemnetPayload::FolderShareAnnounce(forged)
+            .into_raw_packet(vec![99])
+            .unwrap();
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(&raw.to_wire_bytes(), server_addr).await.unwrap();
+
+        let handled = tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("responder should handle 1 packet")
+            .unwrap();
+        assert_eq!(handled, 1);
+
+        let state = server_coord.state.read().await;
+        // Must NEVER pollute local `shared_folders` served over HTTP
+        assert!(!state.shared_folders.contains_key("pwn-etc"));
+        assert!(state.shared_folders.is_empty());
+        // Recorded only in ephemeral in-memory `remote_shared_folders`
+        assert_eq!(state.remote_shared_folders.len(), 1);
+        // Must NEVER serialize `remote_shared_folders` to disk
+        let json = serde_json::to_string(&*state).unwrap();
+        assert!(!json.contains("pwn-etc"));
+    }
+
+    #[test]
+    fn udp_caches_are_strictly_capped_against_floods() {
+        let mut state = MemnetNodeState::default();
+
+        // Flood wave_qa_cache beyond MAX_WAVE_QA_CACHE
+        for i in 0..(MAX_WAVE_QA_CACHE + 50) {
+            let pkt = WaveQaPacket::new(
+                10,
+                "flood-peer",
+                &format!("question-{i}"),
+                &format!("answer-{i}"),
+            );
+            state.record_wave_qa_bounded(pkt);
+        }
+        assert_eq!(state.wave_qa_cache.len(), MAX_WAVE_QA_CACHE);
+
+        // Flood llm_advertisements beyond MAX_LLM_ADVERTISEMENTS
+        let base_ad = LlmCapabilityAdvertisement {
+            beacon_id: "b0".to_string(),
+            origin_node: 1,
+            node_id: "node-0".to_string(),
+            node_name: "peer".to_string(),
+            compute_tier: SovereignComputeTier::Tier1CompactLocalLlm,
+            cpu_arch: "arm64".to_string(),
+            cpu_cores: 4,
+            ram_total_mb: 8192,
+            vram_total_mb: 0,
+            gpu_summary: "none".to_string(),
+            available_models: vec![],
+            trained_souls_count: 0,
+            non_ip_transports: vec![],
+            overlay_endpoints: vec![],
+            spqt_capability_13b_hex: "00".to_string(),
+            wave_frame: WaveFrame79::from_semantic_text("cap"),
+            litany_wire: seal_litany_wire_64b(b"cap", b"cap", 1, 0),
+            timestamp_ms: 1000,
+        };
+        for i in 0..(MAX_LLM_ADVERTISEMENTS + 50) {
+            let mut ad = base_ad.clone();
+            ad.node_id = format!("flood-node-{i}");
+            ad.timestamp_ms = 1000 + i as u64;
+            state.record_llm_advertisement_bounded(ad);
+        }
+        assert_eq!(state.llm_advertisements.len(), MAX_LLM_ADVERTISEMENTS);
     }
 }

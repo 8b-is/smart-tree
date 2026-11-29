@@ -7,8 +7,8 @@ use crate::in_memory_logger::InMemoryLogStore;
 use anyhow::Result;
 use axum::{
     body::Body,
-    extract::ConnectInfo,
-    http::{header, Request, StatusCode},
+    extract::{ConnectInfo, State},
+    http::{header, Method, Request, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -19,7 +19,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Strict loopback Origin check shared by CORS and WebSocket upgrade handlers.
+pub fn is_loopback_origin(origin: &str) -> bool {
+    crate::daemon::is_valid_loopback_origin(origin)
+}
 
 /// Allowed networks for connection filtering
 #[derive(Clone)]
@@ -73,17 +78,12 @@ impl AllowedNetworks {
 
 /// Middleware to check if client IP is allowed
 async fn check_allowed_network(
+    State(allowed): State<AllowedNetworks>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let allowed = req
-        .extensions()
-        .get::<AllowedNetworks>()
-        .map(|nets| nets.is_allowed(addr.ip()))
-        .unwrap_or(true);
-
-    if allowed {
+    if allowed.is_allowed(addr.ip()) {
         Ok(next.run(req).await)
     } else {
         eprintln!("Rejected connection from {}", addr.ip());
@@ -246,8 +246,18 @@ pub async fn start_server(
         .route("/api/debug/test", post(api::inject_debug_test))
         .route("/api/debug/comment", post(api::post_debug_comment))
         .layer(axum::middleware::from_fn(dashboard_debug_middleware))
-        .layer(axum::Extension(allowed.clone()))
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(|origin, _req_parts| {
+                    origin.to_str().is_ok_and(is_loopback_origin)
+                }))
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            allowed.clone(),
+            check_allowed_network,
+        ))
         .with_state(state);
 
     // Bind to all interfaces if networks specified, localhost otherwise

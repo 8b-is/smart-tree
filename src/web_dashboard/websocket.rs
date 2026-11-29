@@ -6,18 +6,35 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// WebSocket handler for terminal connections
+/// WebSocket handler for terminal connections.
+/// Validates strict loopback `Origin` BEFORE upgrading to block Cross-Site WebSocket Hijacking (CSWSH).
 pub async fn terminal_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(state): State<SharedState>,
 ) -> impl IntoResponse {
+    let origin_ok = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(super::server::is_loopback_origin);
+
+    if !origin_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-origin or missing WebSocket Origin rejected",
+        )
+            .into_response();
+    }
+
     ws.on_upgrade(|socket| handle_terminal(socket, state))
+        .into_response()
 }
 
 async fn handle_terminal(socket: WebSocket, state: SharedState) {
