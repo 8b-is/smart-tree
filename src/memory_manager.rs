@@ -81,9 +81,9 @@ impl MemoryManager {
         // Ensure directory exists
         fs::create_dir_all(&st_dir)?;
 
-        // Load existing memories or create new bank
-        let bank = if bank_path.exists() {
-            Self::load_m8(&bank_path)?
+        // Load existing memories or create new bank (quarantining 0-byte truncated files safely)
+        let bank = if let Some(loaded) = Self::open_or_quarantine_empty_bank(&bank_path)? {
+            loaded
         } else {
             // Try to migrate from old GLOBAL JSON format from .mem8
             let json_path = Path::new(&home)
@@ -175,7 +175,7 @@ impl MemoryManager {
 
         non_project.extend(valid_projects);
         self.bank.memories = non_project;
-        let _ = self.save();
+        let _ = self.save_authoritative();
         true
     }
 
@@ -184,11 +184,7 @@ impl MemoryManager {
         if let Some(parent) = bank_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bank = if bank_path.exists() {
-            Self::load_m8(&bank_path)?
-        } else {
-            MemoryBank::default()
-        };
+        let bank = Self::open_or_quarantine_empty_bank(&bank_path)?.unwrap_or_default();
         Ok(Self { bank_path, bank })
     }
 
@@ -447,7 +443,7 @@ impl MemoryManager {
         });
         let removed = before.saturating_sub(self.bank.memories.len());
         if removed > 0 {
-            let _ = self.save();
+            let _ = self.save_authoritative();
         }
         removed
     }
@@ -1435,21 +1431,129 @@ impl MemoryManager {
         )
     }
 
-    /// Save memory bank to disk in .m8 format
+    /// Acquire an exclusive cross-process advisory lock alongside the `.m8` bank file.
+    fn acquire_bank_lock(path: &Path) -> Result<fs::File> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("memories.m8");
+        let lock_path = parent.join(format!("{fname}.lock"));
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+        Ok(lock_file)
+    }
+
+    /// Open an existing `.m8` bank under the cross-process lock.
+    ///
+    /// If the file exists with `0` bytes (for example after an interrupted legacy write),
+    /// it is safely quarantined aside as `<name>.empty-<unix_ts>.bak` rather than deleted,
+    /// and a fresh empty `MemoryBank` is returned. Non-empty corrupted files are NEVER
+    /// overwritten or quarantined silently and continue to return an explicit `Err`.
+    fn open_or_quarantine_empty_bank(path: &Path) -> Result<Option<MemoryBank>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let _lock = Self::acquire_bank_lock(path)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let meta = fs::metadata(path)?;
+        if meta.len() == 0 {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("memories.m8");
+            let unix_secs = Utc::now().timestamp();
+            let mut backup_path = parent.join(format!("{fname}.empty-{unix_secs}.bak"));
+            let mut suffix = 1u32;
+            while backup_path.exists() && suffix < 1000 {
+                backup_path = parent.join(format!("{fname}.empty-{unix_secs}-{suffix}.bak"));
+                suffix += 1;
+            }
+            fs::rename(path, &backup_path)?;
+            return Ok(Some(MemoryBank::default()));
+        }
+        Self::load_m8(path).map(Some)
+    }
+
+    /// Returns `true` when two memories represent the same logical slot for deduplication.
+    fn same_memory_slot(a: &Memory, b: &Memory) -> bool {
+        a.origin == b.origin
+            && a.anchor_type == b.anchor_type
+            && (a.anchor_type == "project"
+                || a.origin.ends_with("/.ssh/config")
+                || a.keywords == b.keywords)
+    }
+
+    /// Merge on-disk memories from concurrent writers into `self.bank` without dropping
+    /// either process's newly anchored records.
+    fn merge_banks(base_disk: &MemoryBank, incoming: &MemoryBank) -> MemoryBank {
+        let mut merged = base_disk.memories.clone();
+        for mem in &incoming.memories {
+            if let Some(existing) = merged.iter_mut().find(|m| Self::same_memory_slot(m, mem)) {
+                if mem.timestamp >= existing.timestamp {
+                    *existing = mem.clone();
+                }
+            } else {
+                merged.push(mem.clone());
+            }
+        }
+        MemoryBank {
+            memories: merged,
+            total_recalls: base_disk.total_recalls.max(incoming.total_recalls),
+            last_accessed: base_disk.last_accessed.max(incoming.last_accessed),
+        }
+    }
+
+    /// Save memory bank to disk in .m8 format, merging any concurrent on-disk anchors under lock.
     pub fn save(&self) -> Result<()> {
-        self.save_m8(&self.bank_path)?;
+        self.save_m8(&self.bank_path, true)?;
+        Ok(())
+    }
+
+    /// Authoritatively write `self.bank` under the cross-process lock (used after explicit
+    /// deletions/compaction so removed entries are not resurrected from disk).
+    fn save_authoritative(&self) -> Result<()> {
+        self.save_m8(&self.bank_path, false)?;
         Ok(())
     }
 
     /// Save as tight binary .m8 format (`M8MEM` v2 with token_codec + Zlib compression & CRC32)
-    fn save_m8(&self, path: &Path) -> Result<()> {
+    /// under an exclusive cross-process lock with `sync_all()` before atomic rename.
+    fn save_m8(&self, path: &Path, merge_disk: bool) -> Result<()> {
         use flate2::{write::ZlibEncoder, Compression};
         use std::io::Write;
+
+        let _lock = Self::acquire_bank_lock(path)?;
+
+        let merged_holder;
+        let bank_to_write: &MemoryBank = if merge_disk && path.exists() {
+            match fs::metadata(path) {
+                Ok(m) if m.len() > 0 => match Self::load_m8(path) {
+                    Ok(disk_bank) => {
+                        merged_holder = Self::merge_banks(&disk_bank, &self.bank);
+                        &merged_holder
+                    }
+                    Err(_) => &self.bank,
+                },
+                _ => &self.bank,
+            }
+        } else {
+            &self.bank
+        };
 
         let mut records_buf = Vec::new();
 
         // Encode each memory into the inner record stream
-        for memory in &self.bank.memories {
+        for memory in &bank_to_write.memories {
             // Type length (1 byte) + type
             let type_bytes = memory.anchor_type.as_bytes();
             let type_len = type_bytes.len().min(u8::MAX as usize);
@@ -1494,22 +1598,39 @@ impl MemoryManager {
         // Magic header: "M8MEM" (5 bytes) + Version 0x02 (tight Zlib-best + CRC32)
         buffer.extend_from_slice(b"M8MEM");
         buffer.push(0x02);
-        buffer.extend_from_slice(&(self.bank.memories.len() as u32).to_le_bytes());
-        buffer.extend_from_slice(&(self.bank.total_recalls as u32).to_le_bytes());
-        buffer.extend_from_slice(&self.bank.last_accessed.timestamp().to_le_bytes());
+        buffer.extend_from_slice(&(bank_to_write.memories.len() as u32).to_le_bytes());
+        buffer.extend_from_slice(&(bank_to_write.total_recalls as u32).to_le_bytes());
+        buffer.extend_from_slice(&bank_to_write.last_accessed.timestamp().to_le_bytes());
         buffer.extend_from_slice(&(records_buf.len() as u32).to_le_bytes());
         buffer.extend_from_slice(&crc.to_le_bytes());
         buffer.extend_from_slice(&compressed);
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tmp_path = parent.join(format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("memories.m8"),
-            std::process::id()
+            std::process::id(),
+            nanos
         ));
-        fs::write(&tmp_path, &buffer)?;
+        let write_result = (|| -> Result<()> {
+            let mut tmp_file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            tmp_file.write_all(&buffer)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         if let Err(err) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
@@ -1869,5 +1990,93 @@ Host i1.is i1
             .find(&["office_atlanta".to_string()])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn empty_zero_byte_bank_is_quarantined_and_recovers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank_path = dir.path().join("memories.m8");
+        fs::write(&bank_path, b"").unwrap();
+
+        let mut mgr = MemoryManager::with_bank_path(bank_path.clone()).unwrap();
+        assert!(mgr.memories().is_empty());
+
+        // Original 0-byte file must be quarantined aside as .empty-*.bak, not silently discarded
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("memories.m8.empty-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        mgr.anchor(
+            "decision",
+            vec!["durability".to_string()],
+            "Recovered from zero-byte bank",
+            "/test",
+        )
+        .unwrap();
+        let reloaded = MemoryManager::with_bank_path(bank_path).unwrap();
+        assert_eq!(reloaded.memories().len(), 1);
+        assert_eq!(
+            reloaded.memories()[0].context,
+            "Recovered from zero-byte bank"
+        );
+    }
+
+    #[test]
+    fn non_empty_corrupt_bank_errors_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank_path = dir.path().join("memories.m8");
+        let garbage = b"NOT_M8_CORRUPT_DATA";
+        fs::write(&bank_path, garbage).unwrap();
+
+        let err = MemoryManager::with_bank_path(bank_path.clone());
+        assert!(err.is_err());
+        // Corrupt file must remain intact on disk
+        assert_eq!(fs::read(&bank_path).unwrap(), garbage);
+    }
+
+    #[test]
+    fn concurrent_memory_managers_merge_without_clobbering_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank_path = dir.path().join("memories.m8");
+
+        // Initial seed saved to disk
+        let mut seed = MemoryManager::with_bank_path(bank_path.clone()).unwrap();
+        seed.anchor("decision", vec!["seed".to_string()], "Initial anchor", "/a")
+            .unwrap();
+
+        // Two separate processes load the same snapshot concurrently
+        let mut proc_a = MemoryManager::with_bank_path(bank_path.clone()).unwrap();
+        let mut proc_b = MemoryManager::with_bank_path(bank_path.clone()).unwrap();
+
+        proc_a
+            .anchor(
+                "decision",
+                vec!["alpha".to_string()],
+                "Anchor from CLI process",
+                "/cli",
+            )
+            .unwrap();
+        proc_b
+            .anchor(
+                "project",
+                vec!["beta".to_string()],
+                "Anchor from hook process",
+                "/hook",
+            )
+            .unwrap();
+
+        // Reloading from disk MUST preserve seed + proc_a + proc_b (no lost-update race)
+        let mut final_mgr = MemoryManager::with_bank_path(bank_path).unwrap();
+        assert_eq!(final_mgr.memories().len(), 3);
+        assert_eq!(final_mgr.find(&["seed".to_string()]).unwrap().len(), 1);
+        assert_eq!(final_mgr.find(&["alpha".to_string()]).unwrap().len(), 1);
+        assert_eq!(final_mgr.find(&["beta".to_string()]).unwrap().len(), 1);
     }
 }

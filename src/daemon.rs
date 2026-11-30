@@ -480,30 +480,35 @@ async fn auth_middleware(
             return next.run(req).await;
         }
 
-        // Check if peer IP from ConnectInfo is loopback or internal safe LAN
+        // Check if peer IP from ConnectInfo is literal loopback (never blanket-trust LAN/Tailscale).
         let peer_ip = req
             .extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let peer_is_lan = peer_ip.map(is_trusted_internal_lan_ip);
+        let peer_is_loopback = peer_ip.is_some_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        });
 
-        let forwarded_untrusted = req
+        let forwarded_non_loopback = req
             .headers()
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|xff| xff.split(',').next())
             .and_then(|first| first.trim().parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| !is_trusted_internal_lan_ip(ip));
+            .is_some_and(|ip| !ip.is_loopback());
 
-        if !forwarded_untrusted && peer_is_lan == Some(true) {
-            // Even when bound externally, guard loopback/LAN unauthenticated access
-            // against DNS rebinding from untrusted public Host/Origin headers.
-            let allow_lan_host = peer_ip.is_some_and(|ip| !ip.is_loopback());
-            if let Err(err) = check_host_and_origin(&req, allow_lan_host) {
+        if !forwarded_non_loopback && peer_is_loopback {
+            // Even when bound externally, guard loopback unauthenticated access
+            // against DNS rebinding from untrusted Host/Origin headers.
+            if let Err(err) = check_host_and_origin(&req, false) {
                 return err.into_response();
             }
             return next.run(req).await;
         }
+        // All non-loopback peers (RFC1918 LAN, Tailscale, WAN) require Bearer/Cookie auth below.
     }
 
     // Reject query-string `?token=` credential leaks unconditionally.
@@ -1066,7 +1071,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     println!("Smart Tree Daemon listening on http://{}", addr);
     if config.allow_external {
         println!(
-            "  🌐 Public internally on LAN: localhost + RFC1918/Link-Local/Tailscale trusted without token"
+            "  🌐 Bound externally (0.0.0.0): loopback uses Host/Origin guard; all non-loopback peers require Bearer token"
         );
     } else {
         println!("  🔒 Bound to localhost only: MCP + dashboard need no token");
@@ -6281,5 +6286,61 @@ mod memory_api_tests {
                 serve_lan_share_from_state(&mesh, "valid_share", "env_alias.txt", &params);
             assert_eq!(env_link_resp.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn external_mode_requires_bearer_token_for_non_loopback_forwarded_peers() {
+        let app = Router::new()
+            .route("/info", get(|| async { "info-ok" }))
+            .layer(middleware::from_fn_with_state(
+                AuthState::new(vec!["st_lan_secret".to_string()], true),
+                auth_middleware,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Forwarded RFC1918 LAN IP without Bearer token MUST be rejected (401)
+        let lan_no_tok = client
+            .get(format!("{base}/info"))
+            .header("X-Forwarded-For", "192.168.1.42")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_no_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // Forwarded Tailscale CGNAT IP without Bearer token MUST be rejected (401)
+        let ts_no_tok = client
+            .get(format!("{base}/info"))
+            .header("X-Forwarded-For", "100.64.1.9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts_no_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // Same peer with valid Bearer token succeeds (200)
+        let lan_ok = client
+            .get(format!("{base}/info"))
+            .header("X-Forwarded-For", "192.168.1.42")
+            .header("Authorization", "Bearer st_lan_secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_ok.status(), StatusCode::OK);
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
     }
 }

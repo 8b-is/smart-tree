@@ -6511,32 +6511,41 @@ mod tests {
         forged.host_path = "/".to_string();
         forged.locally_registered = true;
 
-        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = probe_sock.local_addr().unwrap();
-        drop(probe_sock);
-
         let coord = AsyncMemnetCoordinator::new(MemnetNodeState::default(), 4);
-        let coord_cl = coord.clone();
-        let bind_str = addr.to_string();
-        let task = tokio::spawn(async move {
-            coord_cl
-                .serve_udp_responder_async(&bind_str, Some(1))
+        let mut completed = false;
+        for _ in 0..8 {
+            let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = probe_sock.local_addr().unwrap();
+            drop(probe_sock);
+
+            let coord_cl = coord.clone();
+            let bind_str = addr.to_string();
+            let task = tokio::spawn(async move {
+                coord_cl.serve_udp_responder_async(&bind_str, Some(1)).await
+            });
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if task.is_finished() {
+                // Retry if another parallel test grabbed the ephemeral port between drop & bind
+                let _ = task.await;
+                continue;
+            }
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let pkt = MemnetPayload::FolderShareAnnounce(forged.clone())
+                .into_raw_packet(vec![0xF1])
+                .unwrap();
+            client.send_to(&pkt.to_wire_bytes(), addr).await.unwrap();
+
+            let handled = tokio::time::timeout(Duration::from_secs(2), task)
                 .await
                 .unwrap()
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let pkt = MemnetPayload::FolderShareAnnounce(forged)
-            .into_raw_packet(vec![0xF1])
-            .unwrap();
-        client.send_to(&pkt.to_wire_bytes(), addr).await.unwrap();
-
-        let handled = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(handled, 1);
+                .unwrap()
+                .unwrap();
+            assert_eq!(handled, 1);
+            completed = true;
+            break;
+        }
+        assert!(completed, "async UDP test should bind an ephemeral port");
 
         let snapshot = coord.snapshot().await;
         assert!(!snapshot.shared_folders.contains_key("async_pwn"));
