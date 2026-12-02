@@ -62,6 +62,26 @@ async fn main() -> Result<()> {
         return st::cli_commands::handle_cheet_command();
     }
 
+    // Offline Triad chat: hand the terminal to `pqtrn-sleep chat-v2` and leave with its
+    // exit code. No daemon, no network.
+    if cli.triad_chat || cli.triad_once.is_some() {
+        let options = st::triad_chat::TriadOptions {
+            once: cli.triad_once.clone(),
+            model: cli.triad_model.clone(),
+            speaker: cli.triad_speaker,
+            context_dir: cli
+                .triad_context
+                .then(|| PathBuf::from(cli.path.as_deref().unwrap_or("."))),
+        };
+        match st::triad_chat::run(&options) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("st: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if let Some(shell) = cli.completions {
         st::completions::print_completions(shell);
         return Ok(());

@@ -103,6 +103,45 @@ pub struct Cli {
     #[arg(long, exclusive = true, help_heading = "Interactive Modes")]
     pub terminal: bool,
 
+    /// Chat offline with the zero-float PQTRN Triad model (runs `pqtrn-sleep chat-v2`)
+    #[arg(long, group = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_chat: bool,
+
+    /// Ask the offline Triad model one question, print the reply and exit
+    #[arg(
+        long,
+        value_name = "PROMPT",
+        group = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_once: Option<String>,
+
+    /// Triad checkpoint to load (default: newest in ~/.cache/pqtrn-triad-models)
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_model: Option<std::path::PathBuf>,
+
+    /// Who the Triad model answers as
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        default_value = "ASSISTANT",
+        value_name = "SPEAKER",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_speaker: crate::triad_chat::TriadSpeaker,
+
+    /// Give the Triad model a short outline of the target directory
+    /// (names and sizes only; hidden, env and secret-looking files are left out)
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_context: bool,
+
     /// Launch the PTY web dashboard (browser terminal + file browser).
     /// Separate port so it never collides with the HTTP daemon (28428).
     #[arg(
