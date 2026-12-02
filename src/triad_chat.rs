@@ -12,7 +12,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Checkpoints under `~/.cache/pqtrn-triad-models/`, newest and best first.
+/// Fixed fallback list under `~/.cache/pqtrn-triad-models/`, newest and best first. It is
+/// consulted only when no versioned `triad-vNN-<kind>.pqtt` checkpoint is found.
 pub const MODEL_CANDIDATES: [&str; 5] = [
     "triad-v04-phoenix2-qat.pqtt",
     "triad-v04-spqt1.pqtt",
@@ -20,6 +21,8 @@ pub const MODEL_CANDIDATES: [&str; 5] = [
     "triad-v03b-spqt1.pqtt",
     "triad-v02-absmean.pqtt",
 ];
+/// Checkpoint kinds picked up for any version, best first within one version.
+pub const MODEL_KINDS: [&str; 2] = ["phoenix2-qat", "spqt1"];
 pub const MODEL_DIR: &str = ".cache/pqtrn-triad-models";
 pub const BIN_NAME: &str = "pqtrn-sleep";
 pub const BIN_ENV: &str = "PQTRN_SLEEP_BIN";
@@ -66,6 +69,45 @@ pub struct TriadOptions {
 
 // --- discovery ---------------------------------------------------------------------------
 
+/// Splits `triad-v<digits><letters>-<kind>.pqtt` into (version number, revision letters,
+/// rank of the kind in [`MODEL_KINDS`]). Any other name gives `None`.
+fn parse_versioned(name: &str) -> Option<(u64, &str, usize)> {
+    let rest = name.strip_prefix("triad-v")?.strip_suffix(".pqtt")?;
+    let (version, kind) = rest.split_once('-')?;
+    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, revision) = version.split_at(digits);
+    if digits == 0 || !revision.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let rank = MODEL_KINDS.iter().position(|k| *k == kind)?;
+    Some((number.parse().ok()?, revision, rank))
+}
+
+/// The checkpoint with the highest version in `dir`: v05 beats v04, v03b beats v03, and
+/// within one version the earlier entry of [`MODEL_KINDS`] wins.
+fn newest_versioned(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<((u64, String), usize, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let file_name = entry.file_name();
+        let Some((number, revision, rank)) = file_name.to_str().and_then(parse_versioned) else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let version = (number, revision.to_string());
+        let better = match &best {
+            None => true,
+            Some((v, r, _)) => version > *v || (version == *v && rank < *r),
+        };
+        if better {
+            best = Some((version, rank, path));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
 /// The checkpoint to load: the override if given, else the first candidate that exists.
 pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = override_path {
@@ -78,13 +120,17 @@ pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> 
         );
     }
     let dir = home.join(MODEL_DIR);
+    if let Some(found) = newest_versioned(&dir) {
+        return Ok(found);
+    }
     if let Some(found) = (MODEL_CANDIDATES.iter().map(|name| dir.join(name))).find(|p| p.is_file())
     {
         return Ok(found);
     }
     bail!(
-        "No Triad checkpoint found in {}.\n  Looked for, in order: {}\n  Train or copy one there, or point at a file with --triad-model <PATH>.",
+        "No Triad checkpoint found in {}.\n  Looked for the highest triad-vNN-{{{}}}.pqtt, then, in order: {}\n  Train or copy one there, or point at a file with --triad-model <PATH>.",
         dir.display(),
+        MODEL_KINDS.join(","),
         MODEL_CANDIDATES.join(", ")
     )
 }
@@ -469,11 +515,62 @@ mod tests {
             touch(&dir.join(name), false);
             assert_eq!(find_model(home.path(), None).unwrap(), dir.join(name));
         }
+        // An unknown kind is never picked, whatever its version.
         touch(&dir.join("triad-v99-unknown.pqtt"), false);
         assert_eq!(
             find_model(home.path(), None).unwrap(),
             dir.join(MODEL_CANDIDATES[0])
         );
+    }
+
+    #[test]
+    fn future_versions_are_discovered_without_a_code_change() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        // Each step adds a file that must take over from everything before it.
+        for name in [
+            "triad-v02-absmean.pqtt",
+            "triad-v04-spqt1.pqtt",
+            "triad-v04-phoenix2-qat.pqtt",
+            "triad-v05-spqt1.pqtt",
+            "triad-v05-phoenix2-qat.pqtt",
+            "triad-v05b-spqt1.pqtt",
+            "triad-v9-spqt1.pqtt",
+            "triad-v10-spqt1.pqtt",
+            "triad-v10-phoenix2-qat.pqtt",
+            "triad-v123-spqt1.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+            assert_eq!(find_model(home.path(), None).unwrap(), dir.join(name));
+        }
+        // None of these may displace the winner.
+        for name in [
+            "triad-v999-showdown.json",
+            "triad-v999-phoenix2.pqtt",
+            "triad-v999-phoenix2-qat.pqtt.tmp",
+            "triad-vX-spqt1.pqtt",
+            "triad-v999B-spqt1.pqtt",
+            "baby-v999-spqt1.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+        }
+        fs::create_dir_all(dir.join("triad-v998-phoenix2-qat.pqtt")).unwrap();
+        assert_eq!(
+            find_model(home.path(), None).unwrap(),
+            dir.join("triad-v123-spqt1.pqtt")
+        );
+    }
+
+    #[test]
+    fn versioned_names_parse_into_number_revision_and_kind() {
+        assert_eq!(
+            parse_versioned("triad-v05-phoenix2-qat.pqtt"),
+            Some((5, "", 0))
+        );
+        assert_eq!(parse_versioned("triad-v03b-spqt1.pqtt"), Some((3, "b", 1)));
+        assert_eq!(parse_versioned("triad-v02-absmean.pqtt"), None);
+        assert_eq!(parse_versioned("triad-v-spqt1.pqtt"), None);
+        assert_eq!(parse_versioned("triad-v05-spqt1.json"), None);
     }
 
     #[test]
