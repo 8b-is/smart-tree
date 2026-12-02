@@ -62,6 +62,15 @@ async fn main() -> Result<()> {
         return st::cli_commands::handle_cheet_command();
     }
 
+    // List the Triad and Gem checkpoints on disk. Reads file headers only.
+    if cli.triad_list {
+        if let Err(e) = st::triad_chat::list() {
+            eprintln!("st: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Offline Triad chat: hand the terminal to `pqtrn-sleep chat-v2` and leave with its
     // exit code. No daemon, no network.
     if cli.triad_chat || cli.triad_once.is_some() {

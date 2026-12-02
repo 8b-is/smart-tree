@@ -1,19 +1,20 @@
-//! Offline chat with the PQTRN Triad model, straight from `st`.
+//! Offline chat with the PQTRN Triad and PQTRN-Gem models, straight from `st`.
 //!
 //! `st` does not run the model itself: it finds the newest checkpoint and the
 //! `pqtrn-sleep` binary, optionally writes a short summary of the target directory to a
-//! private temp file, and hands the terminal to `pqtrn-sleep chat-v2`. Nothing here
-//! touches the network. All arithmetic is integer.
+//! private temp file, and hands the terminal to `pqtrn-sleep chat-v2`. `--triad-list`
+//! shows the checkpoints on disk from their headers alone. Nothing here touches the
+//! network. All arithmetic is integer.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Fixed fallback list under `~/.cache/pqtrn-triad-models/`, newest and best first. It is
-/// consulted only when no versioned `triad-vNN-<kind>.pqtt` checkpoint is found.
+/// consulted only when no `gem-*` and no versioned `triad-vNN-<kind>.pqtt` is found.
 pub const MODEL_CANDIDATES: [&str; 5] = [
     "triad-v04-phoenix2-qat.pqtt",
     "triad-v04-spqt1.pqtt",
@@ -22,7 +23,16 @@ pub const MODEL_CANDIDATES: [&str; 5] = [
     "triad-v02-absmean.pqtt",
 ];
 /// Checkpoint kinds picked up for any version, best first within one version.
-pub const MODEL_KINDS: [&str; 2] = ["phoenix2-qat", "spqt1"];
+pub const MODEL_KINDS: [&str; 4] = ["phoenix2-qat", "phoenix2", "spqt1-qat", "spqt1"];
+/// The named PQTRN-Gem 1.7B checkpoints, best first. A versioned `gem-vNN` beats them.
+pub const GEM_NAMED: [&str; 4] = [
+    "gem-1.7b-phoenix2-qat.pqtt",
+    "gem-1.7b-phoenix2.pqtt",
+    "gem-1.7b-spqt1-qat.pqtt",
+    "gem-1.7b-spqt1.pqtt",
+];
+const GEM_PREFIX: &str = "gem-v";
+const TRIAD_PREFIX: &str = "triad-v";
 pub const MODEL_DIR: &str = ".cache/pqtrn-triad-models";
 pub const BIN_NAME: &str = "pqtrn-sleep";
 pub const BIN_ENV: &str = "PQTRN_SLEEP_BIN";
@@ -31,7 +41,11 @@ const BIN_HOME_FALLBACKS: [&str; 2] = [
     "source/8t-is/.worktree-codex-pqtrn-triad-train/target/release/pqtrn-sleep",
 ];
 /// The directory summary never exceeds this many bytes.
-pub const CONTEXT_MAX_BYTES: usize = 1200;
+pub const CONTEXT_MAX_BYTES: usize = 2048;
+/// The line taken from `Cargo.toml` never exceeds this many bytes.
+pub const PACKAGE_LINE_MAX_BYTES: usize = 160;
+/// `Cargo.toml` is read no further than this.
+const MANIFEST_READ_BYTES: u64 = 64 * 1024;
 
 /// Who the model answers as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -69,10 +83,10 @@ pub struct TriadOptions {
 
 // --- discovery ---------------------------------------------------------------------------
 
-/// Splits `triad-v<digits><letters>-<kind>.pqtt` into (version number, revision letters,
+/// Splits `<prefix><digits><letters>-<kind>.pqtt` into (version number, revision letters,
 /// rank of the kind in [`MODEL_KINDS`]). Any other name gives `None`.
-fn parse_versioned(name: &str) -> Option<(u64, &str, usize)> {
-    let rest = name.strip_prefix("triad-v")?.strip_suffix(".pqtt")?;
+fn parse_versioned<'a>(name: &'a str, prefix: &str) -> Option<(u64, &'a str, usize)> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".pqtt")?;
     let (version, kind) = rest.split_once('-')?;
     let digits = version.bytes().take_while(u8::is_ascii_digit).count();
     let (number, revision) = version.split_at(digits);
@@ -83,13 +97,15 @@ fn parse_versioned(name: &str) -> Option<(u64, &str, usize)> {
     Some((number.parse().ok()?, revision, rank))
 }
 
-/// The checkpoint with the highest version in `dir`: v05 beats v04, v03b beats v03, and
-/// within one version the earlier entry of [`MODEL_KINDS`] wins.
-fn newest_versioned(dir: &Path) -> Option<PathBuf> {
+/// The checkpoint named `<prefix>NN…` with the highest version in `dir`: v05 beats v04,
+/// v03b beats v03, and within one version the earlier entry of [`MODEL_KINDS`] wins.
+fn newest_versioned(dir: &Path, prefix: &str) -> Option<PathBuf> {
     let mut best: Option<((u64, String), usize, PathBuf)> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let file_name = entry.file_name();
-        let Some((number, revision, rank)) = file_name.to_str().and_then(parse_versioned) else {
+        let Some((number, revision, rank)) =
+            (file_name.to_str()).and_then(|n| parse_versioned(n, prefix))
+        else {
             continue;
         };
         let path = entry.path();
@@ -108,7 +124,18 @@ fn newest_versioned(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, _, path)| path)
 }
 
-/// The checkpoint to load: the override if given, else the first candidate that exists.
+/// The checkpoint a chat loads from `dir` when none is named: the newest `gem-vNN`, then
+/// the named Gem 1.7B files, then the newest `triad-vNN`, then [`MODEL_CANDIDATES`].
+pub fn default_model(dir: &Path) -> Option<PathBuf> {
+    let first_present =
+        |names: &[&str]| (names.iter().map(|name| dir.join(name))).find(|path| path.is_file());
+    newest_versioned(dir, GEM_PREFIX)
+        .or_else(|| first_present(&GEM_NAMED))
+        .or_else(|| newest_versioned(dir, TRIAD_PREFIX))
+        .or_else(|| first_present(&MODEL_CANDIDATES))
+}
+
+/// The checkpoint to load: the override if given, else [`default_model`].
 pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = override_path {
         if path.is_file() {
@@ -120,17 +147,14 @@ pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> 
         );
     }
     let dir = home.join(MODEL_DIR);
-    if let Some(found) = newest_versioned(&dir) {
+    if let Some(found) = default_model(&dir) {
         return Ok(found);
     }
-    if let Some(found) = (MODEL_CANDIDATES.iter().map(|name| dir.join(name))).find(|p| p.is_file())
-    {
-        return Ok(found);
-    }
+    let kinds = MODEL_KINDS.join(",");
     bail!(
-        "No Triad checkpoint found in {}.\n  Looked for the highest triad-vNN-{{{}}}.pqtt, then, in order: {}\n  Train or copy one there, or point at a file with --triad-model <PATH>.",
+        "No Triad or Gem checkpoint found in {}.\n  Looked for, in order: the highest gem-vNN-{{{kinds}}}.pqtt; {}; the highest triad-vNN-{{{kinds}}}.pqtt; {}\n  Train or copy one there, or point at a file with --triad-model <PATH>.",
         dir.display(),
-        MODEL_KINDS.join(","),
+        GEM_NAMED.join(", "),
         MODEL_CANDIDATES.join(", ")
     )
 }
@@ -243,10 +267,88 @@ fn printable_name(name: &OsStr) -> Option<String> {
     (name.len() <= 60 && !name.chars().any(char::is_control)).then(|| name.to_string())
 }
 
-/// A short plain-text summary of `dir` for the model: its name, git branch, and its
-/// largest directories and files by name and size. File contents are never read, hidden
-/// and secret-looking entries are left out, and symbolic links are not followed. The
-/// result is at most [`CONTEXT_MAX_BYTES`] bytes.
+/// The value of a single-line TOML string (`"basic"` or `'literal'`), without control
+/// characters. Multi-line strings, tables and anything else give `None`.
+fn toml_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    let mut out = String::new();
+    if let Some(rest) = value.strip_prefix('"') {
+        if rest.starts_with('"') {
+            return None; // empty, or the start of a multi-line string
+        }
+        let mut chars = rest.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' | 't' | 'r' => out.push(' '),
+                    c @ ('"' | '\\') => out.push(c),
+                    _ => return None,
+                },
+                c => out.push(c),
+            }
+        }
+    } else {
+        let rest = value.strip_prefix('\'')?;
+        out.push_str(&rest[..rest.find('\'')?]);
+    }
+    let clean: String = (out.chars().filter(|c| !c.is_control())).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// One line naming the Cargo package in `manifest` text: its `[package]` `name` and
+/// `description`, at most [`PACKAGE_LINE_MAX_BYTES`] bytes. Nothing else is taken.
+pub fn package_summary(manifest: &str) -> Option<String> {
+    let (mut in_package, mut name, mut description) = (false, None, None);
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "name" if in_package && name.is_none() => name = toml_string(value),
+            "description" if in_package && description.is_none() => {
+                description = toml_string(value);
+            }
+            _ => {}
+        }
+    }
+    let mut line = format!("Cargo package: {}", name?);
+    if let Some(description) = description {
+        line.push_str(" - ");
+        line.push_str(&description);
+    }
+    let mut cut = line.len().min(PACKAGE_LINE_MAX_BYTES);
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.truncate(cut);
+    Some(line)
+}
+
+/// The package line for `dir`, when it holds a regular (not linked) `Cargo.toml`.
+fn package_line(dir: &Path) -> Option<String> {
+    let path = dir.join("Cargo.toml");
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (fs::File::open(&path).ok()?.take(MANIFEST_READ_BYTES))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    package_summary(&String::from_utf8_lossy(&bytes))
+}
+
+/// A short plain-text summary of `dir` for the model: its name, git branch, Cargo package
+/// name and description, and its largest directories and files by name and size. The
+/// only file content read is the `[package]` name and description of `Cargo.toml`;
+/// hidden and secret-looking entries are left out, and symbolic links are not followed.
+/// The result is at most [`CONTEXT_MAX_BYTES`] bytes.
 pub fn build_context(dir: &Path) -> String {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let name = (dir.file_name().and_then(printable_name)).unwrap_or_else(|| "directory".into());
@@ -274,10 +376,11 @@ pub fn build_context(dir: &Path) -> String {
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut lines = vec![
-        "Smart Tree context (names and sizes only)".to_string(),
+        "Smart Tree context (outline only, no file contents)".to_string(),
         format!("Directory: {name}"),
     ];
     lines.extend(git_branch(&dir).map(|b| format!("Git branch: {b}")));
+    lines.extend(package_line(&dir));
     lines.push(format!(
         "Contains: {} directories, {} files",
         dirs.len(),
@@ -413,8 +516,13 @@ pub fn banner(
         Some(n) => format!("directory summary, {n} bytes"),
         None => "none (add --triad-context to share this directory's outline)".to_string(),
     };
+    let family = if model_name.starts_with("gem-") {
+        "PQTRN-Gem"
+    } else {
+        "PQTRN Triad"
+    };
     [
-        format!("{c}{b}  Smart Tree × PQTRN Triad{r}{c}  ·  offline chat, zero floats{r}"),
+        format!("{c}{b}  Smart Tree × {family}{r}{c}  ·  offline chat, zero floats{r}"),
         format!("{e}  model    {r}{model_name}"),
         format!("{e}  speaker  {r}{}", speaker.as_arg()),
         format!("{e}  context  {r}{context}"),
@@ -422,6 +530,199 @@ pub fn banner(
         String::new(),
     ]
     .join("\n")
+}
+
+// --- checkpoint listing ------------------------------------------------------------------
+
+/// The fixed-size start of a `PQTT02` checkpoint file.
+pub const HEADER_BYTES: usize = 48;
+const HEADER_MAGIC: &[u8; 8] = b"PQTT02\0\0";
+
+/// The `PQTT02` header: an 8-byte magic followed by ten little-endian `u32` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PqttHeader {
+    pub version: u32,
+    pub vocab: u32,
+    pub d: u32,
+    pub layers: u32,
+    pub heads: u32,
+    pub ff: u32,
+    pub ctx: u32,
+    pub planes: u32,
+    pub rope_theta: u32,
+    pub flags: u32,
+}
+
+impl PqttHeader {
+    /// Reads the header from the first [`HEADER_BYTES`] bytes of a file. Too few bytes
+    /// or a different magic give `None`.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..HEADER_BYTES)?;
+        if &bytes[..8] != HEADER_MAGIC {
+            return None;
+        }
+        let field = |index: usize| {
+            let at = 8 + index * 4;
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        Some(Self {
+            version: field(0),
+            vocab: field(1),
+            d: field(2),
+            layers: field(3),
+            heads: field(4),
+            ff: field(5),
+            ctx: field(6),
+            planes: field(7),
+            rope_theta: field(8),
+            flags: field(9),
+        })
+    }
+
+    /// Weight packing and prompt format, such as `Phoenix-2 ChatML`.
+    pub fn format(&self) -> String {
+        let planes = match self.planes {
+            1 => "SPQT-1".to_string(),
+            2 => "Phoenix-2".to_string(),
+            n => format!("{n} planes"),
+        };
+        match self.flags {
+            0 => planes,
+            1 => format!("{planes} Triad"),
+            2 => format!("{planes} ChatML"),
+            n => format!("{planes} flags={n}"),
+        }
+    }
+
+    /// Model size, such as `L24 d2048 v49152 ctx1024`.
+    pub fn shape(&self) -> String {
+        format!(
+            "L{} d{} v{} ctx{}",
+            self.layers, self.d, self.vocab, self.ctx
+        )
+    }
+}
+
+/// One `.pqtt` file found on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    pub name: String,
+    pub bytes: u64,
+    /// `None` when the file is too short or does not start with the `PQTT02` magic.
+    pub header: Option<PqttHeader>,
+}
+
+/// Every regular `.pqtt` file in `dir`, by name. Only the first [`HEADER_BYTES`] bytes of
+/// each file are read; an unreadable or damaged file is listed with no header.
+pub fn scan_models(dir: &Path) -> Vec<ModelEntry> {
+    let mut entries: Vec<ModelEntry> = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(name) = printable_name(&entry.file_name()) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !name.ends_with(".pqtt") || !meta.is_file() {
+            continue;
+        }
+        let mut head = Vec::with_capacity(HEADER_BYTES);
+        let read = fs::File::open(&path)
+            .and_then(|file| file.take(HEADER_BYTES as u64).read_to_end(&mut head));
+        entries.push(ModelEntry {
+            name,
+            bytes: meta.len(),
+            header: read.ok().and_then(|_| PqttHeader::parse(&head)),
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// The `--triad-list` table. `default_name` is the file a chat would load; it gets the
+/// `*` marker. Plain text when `color` is false.
+pub fn render_model_list(
+    dir_label: &str,
+    entries: &[ModelEntry],
+    default_name: Option<&str>,
+    color: bool,
+) -> String {
+    let paint = |code: &'static str| if color { code } else { "" };
+    let (c, e, a, b, r) = (
+        paint(CYAN),
+        paint(EMERALD),
+        paint(AMBER),
+        paint(BOLD),
+        paint(RESET),
+    );
+    let mut out = format!("{c}{b}  Smart Tree × PQTRN checkpoints{r}{c}  ·  {dir_label}{r}\n");
+    if entries.is_empty() {
+        out.push_str(&format!(
+            "{a}  No .pqtt checkpoints here yet. Train or copy one in, or use --triad-model <PATH>.{r}\n"
+        ));
+        return out;
+    }
+    let rows: Vec<[String; 4]> = entries
+        .iter()
+        .map(|entry| {
+            let (format, shape) = match &entry.header {
+                Some(header) => (header.format(), header.shape()),
+                None => ("(invalid header)".to_string(), String::new()),
+            };
+            [entry.name.clone(), human_size(entry.bytes), format, shape]
+        })
+        .collect();
+    let titles = ["MODEL", "SIZE", "FORMAT", "SHAPE"];
+    let width = |column: usize| {
+        (rows.iter().map(|row| row[column].chars().count()))
+            .chain([titles[column].len()])
+            .max()
+            .unwrap_or(0)
+    };
+    let (w_name, w_size, w_format) = (width(0), width(1), width(2));
+    out.push_str(&format!(
+        "{c}    {:<w_name$}  {:>w_size$}  {:<w_format$}  {}{r}\n",
+        titles[0], titles[1], titles[2], titles[3]
+    ));
+    for (entry, [name, size, format, shape]) in entries.iter().zip(&rows) {
+        let marker = if default_name == Some(entry.name.as_str()) {
+            format!("{e}{b}*{r}")
+        } else {
+            " ".to_string()
+        };
+        let tint = if entry.header.is_some() { "" } else { a };
+        let line = format!(
+            "  {marker} {name:<w_name$}  {size:>w_size$}  {tint}{format:<w_format$}  {shape}"
+        );
+        out.push_str(line.trim_end());
+        out.push_str(if entry.header.is_some() { "" } else { r });
+        out.push('\n');
+    }
+    out.push_str(&match default_name {
+        Some(_) => format!("{e}  * loaded by default by --triad-chat and --triad-once{r}\n"),
+        None => {
+            format!("{a}  None of these is a default; pick one with --triad-model <PATH>.{r}\n")
+        }
+    });
+    out
+}
+
+/// Print the checkpoints under `~/.cache/pqtrn-triad-models/` to standard output.
+pub fn list() -> Result<()> {
+    let dir = home_dir()?.join(MODEL_DIR);
+    let entries = scan_models(&dir);
+    let default = default_model(&dir);
+    let default_name = default
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str);
+    let stdout = std::io::stdout();
+    let color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let table = render_model_list(&format!("~/{MODEL_DIR}"), &entries, default_name, color);
+    // A closed pipe (`st --triad-list | head -1`) is not an error worth reporting.
+    let _ = stdout.lock().write_all(table.as_bytes());
+    Ok(())
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -546,7 +847,7 @@ mod tests {
         // None of these may displace the winner.
         for name in [
             "triad-v999-showdown.json",
-            "triad-v999-phoenix2.pqtt",
+            "triad-v999-absmean-phoenix2.pqtt",
             "triad-v999-phoenix2-qat.pqtt.tmp",
             "triad-vX-spqt1.pqtt",
             "triad-v999B-spqt1.pqtt",
@@ -563,14 +864,370 @@ mod tests {
 
     #[test]
     fn versioned_names_parse_into_number_revision_and_kind() {
+        let triad = |name| parse_versioned(name, TRIAD_PREFIX);
+        assert_eq!(triad("triad-v05-phoenix2-qat.pqtt"), Some((5, "", 0)));
+        assert_eq!(triad("triad-v05-phoenix2.pqtt"), Some((5, "", 1)));
+        assert_eq!(triad("triad-v05-spqt1-qat.pqtt"), Some((5, "", 2)));
+        assert_eq!(triad("triad-v03b-spqt1.pqtt"), Some((3, "b", 3)));
+        assert_eq!(triad("triad-v02-absmean.pqtt"), None);
+        assert_eq!(triad("triad-v-spqt1.pqtt"), None);
+        assert_eq!(triad("triad-v05-spqt1.json"), None);
+        assert_eq!(triad("gem-v05-spqt1.pqtt"), None);
+        let gem = |name| parse_versioned(name, GEM_PREFIX);
+        assert_eq!(gem("gem-v2b-phoenix2.pqtt"), Some((2, "b", 1)));
+        assert_eq!(gem("gem-1.7b-phoenix2.pqtt"), None);
+        assert_eq!(gem("triad-v05-spqt1.pqtt"), None);
+    }
+
+    #[test]
+    fn kinds_rank_within_one_version() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        for kind in MODEL_KINDS.iter().rev() {
+            let name = format!("triad-v06-{kind}.pqtt");
+            touch(&dir.join(&name), false);
+            assert_eq!(find_model(home.path(), None).unwrap(), dir.join(&name));
+        }
+    }
+
+    #[test]
+    fn gem_checkpoints_come_before_every_triad_one() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        // Each step adds a file that must take over from everything before it.
+        for name in [
+            "triad-v06-phoenix2-qat.pqtt",
+            "triad-v99-phoenix2-qat.pqtt",
+            "gem-1.7b-spqt1.pqtt",
+            "gem-1.7b-spqt1-qat.pqtt",
+            "gem-1.7b-phoenix2.pqtt",
+            "gem-1.7b-phoenix2-qat.pqtt",
+            "gem-v01-spqt1.pqtt",
+            "gem-v01-phoenix2-qat.pqtt",
+            "gem-v02-spqt1.pqtt",
+            "gem-v02b-spqt1.pqtt",
+            "gem-v10-spqt1-qat.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+            assert_eq!(find_model(home.path(), None).unwrap(), dir.join(name));
+        }
+        // None of these may displace the winner.
+        for name in [
+            "gem-v99-phoenix2-qat.pqtt.tmp",
+            "gem-v99-phoenix2-qat.json",
+            "gem-v99-unknown.pqtt",
+            "gem-9.9b-phoenix2-qat.pqtt",
+            "triad-v999-phoenix2-qat.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+        }
+        fs::create_dir_all(dir.join("gem-v98-phoenix2-qat.pqtt")).unwrap();
         assert_eq!(
-            parse_versioned("triad-v05-phoenix2-qat.pqtt"),
-            Some((5, "", 0))
+            find_model(home.path(), None).unwrap(),
+            dir.join("gem-v10-spqt1-qat.pqtt")
         );
-        assert_eq!(parse_versioned("triad-v03b-spqt1.pqtt"), Some((3, "b", 1)));
-        assert_eq!(parse_versioned("triad-v02-absmean.pqtt"), None);
-        assert_eq!(parse_versioned("triad-v-spqt1.pqtt"), None);
-        assert_eq!(parse_versioned("triad-v05-spqt1.json"), None);
+    }
+
+    #[test]
+    fn a_named_gem_directory_or_temp_file_is_not_a_model() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        touch(&dir.join("triad-v06-phoenix2-qat.pqtt"), false);
+        fs::create_dir_all(dir.join(GEM_NAMED[0])).unwrap();
+        touch(&dir.join(format!("{}.tmp", GEM_NAMED[1])), false);
+        assert_eq!(
+            find_model(home.path(), None).unwrap(),
+            dir.join("triad-v06-phoenix2-qat.pqtt")
+        );
+    }
+
+    /// A header with the given fields, followed by `extra` bytes of weights.
+    fn header_bytes(fields: [u32; 10], extra: usize) -> Vec<u8> {
+        let mut bytes = HEADER_MAGIC.to_vec();
+        for field in fields {
+            bytes.extend(field.to_le_bytes());
+        }
+        bytes.extend(vec![0xAB; extra]);
+        bytes
+    }
+
+    const TRIAD_FIELDS: [u32; 10] = [2, 16384, 768, 12, 12, 2048, 512, 2, 10000, 1];
+    const GEM_FIELDS: [u32; 10] = [2, 49152, 2048, 24, 32, 8192, 1024, 2, 10000, 2];
+
+    #[test]
+    fn a_pqtt02_header_is_read_little_endian_from_48_bytes() {
+        let triad = PqttHeader::parse(&header_bytes(TRIAD_FIELDS, 0)).unwrap();
+        assert_eq!(
+            triad,
+            PqttHeader {
+                version: 2,
+                vocab: 16384,
+                d: 768,
+                layers: 12,
+                heads: 12,
+                ff: 2048,
+                ctx: 512,
+                planes: 2,
+                rope_theta: 10000,
+                flags: 1,
+            }
+        );
+        assert_eq!(triad.format(), "Phoenix-2 Triad");
+        assert_eq!(triad.shape(), "L12 d768 v16384 ctx512");
+
+        // Bytes after the header are ignored.
+        let gem = PqttHeader::parse(&header_bytes(GEM_FIELDS, 500)).unwrap();
+        assert_eq!(gem.format(), "Phoenix-2 ChatML");
+        assert_eq!(gem.shape(), "L24 d2048 v49152 ctx1024");
+
+        let mut spqt = TRIAD_FIELDS;
+        (spqt[7], spqt[9]) = (1, 0);
+        assert_eq!(
+            PqttHeader::parse(&header_bytes(spqt, 0)).unwrap().format(),
+            "SPQT-1"
+        );
+        (spqt[7], spqt[9]) = (7, 9);
+        assert_eq!(
+            PqttHeader::parse(&header_bytes(spqt, 0)).unwrap().format(),
+            "7 planes flags=9"
+        );
+        // The largest values do not overflow anything.
+        let max = PqttHeader::parse(&header_bytes([u32::MAX; 10], 0)).unwrap();
+        assert!(max.shape().contains("ctx4294967295"));
+    }
+
+    #[test]
+    fn a_short_or_foreign_header_is_rejected() {
+        let good = header_bytes(TRIAD_FIELDS, 0);
+        assert_eq!(good.len(), HEADER_BYTES);
+        for cut in [0, 1, 7, 8, 47] {
+            assert_eq!(PqttHeader::parse(&good[..cut]), None, "{cut} bytes");
+        }
+        for magic in [
+            &b"PQTT01\0\0"[..],
+            b"PQTT02\0\x01",
+            b"pqtt02\0\0",
+            b"GGUF\0\0\0\0",
+        ] {
+            let mut bad = good.clone();
+            bad[..8].copy_from_slice(magic);
+            assert_eq!(PqttHeader::parse(&bad), None, "{magic:?}");
+        }
+    }
+
+    fn sample_models(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("gem-1.7b-phoenix2-qat.pqtt"),
+            header_bytes(GEM_FIELDS, 3 * 1_048_576),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("triad-v06-phoenix2-qat.pqtt"),
+            header_bytes(TRIAD_FIELDS, 2048),
+        )
+        .unwrap();
+        fs::write(dir.join("triad-v01-truncated.pqtt"), &HEADER_MAGIC[..]).unwrap();
+        fs::write(dir.join("triad-v01-garbage.pqtt"), vec![0x5A; 4096]).unwrap();
+        fs::write(dir.join("triad-v01-empty.pqtt"), b"").unwrap();
+        // Not checkpoints: these must not be listed.
+        fs::write(dir.join("train_receipt.json"), b"{}").unwrap();
+        fs::write(
+            dir.join("gem-v9-spqt1.pqtt.tmp"),
+            header_bytes(GEM_FIELDS, 0),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("folder.pqtt")).unwrap();
+    }
+
+    #[test]
+    fn the_scan_lists_pqtt_files_and_survives_damaged_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        assert!(scan_models(&dir).is_empty(), "a missing directory is empty");
+        sample_models(&dir);
+        let found = scan_models(&dir);
+        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "gem-1.7b-phoenix2-qat.pqtt",
+                "triad-v01-empty.pqtt",
+                "triad-v01-garbage.pqtt",
+                "triad-v01-truncated.pqtt",
+                "triad-v06-phoenix2-qat.pqtt",
+            ]
+        );
+        assert_eq!(found[0].bytes, 48 + 3 * 1_048_576);
+        assert_eq!(found[0].header.unwrap().layers, 24);
+        assert!(found[1..4].iter().all(|m| m.header.is_none()));
+        assert_eq!(found[4].header.unwrap().flags, 1);
+    }
+
+    #[test]
+    fn the_model_list_is_an_aligned_plain_table_without_colour() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        sample_models(&dir);
+        let default = default_model(&dir).unwrap();
+        let default_name = default.file_name().unwrap().to_str().unwrap();
+        assert_eq!(default_name, "gem-1.7b-phoenix2-qat.pqtt");
+        let text = render_model_list("~/models", &scan_models(&dir), Some(default_name), false);
+        assert!(!text.contains('\x1b'), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "  Smart Tree × PQTRN checkpoints  ·  ~/models",
+                "    MODEL                        SIZE  FORMAT            SHAPE",
+                "  * gem-1.7b-phoenix2-qat.pqtt   3 MB  Phoenix-2 ChatML  L24 d2048 v49152 ctx1024",
+                "    triad-v01-empty.pqtt          0 B  (invalid header)",
+                "    triad-v01-garbage.pqtt       4 KB  (invalid header)",
+                "    triad-v01-truncated.pqtt      8 B  (invalid header)",
+                "    triad-v06-phoenix2-qat.pqtt  2 KB  Phoenix-2 Triad   L12 d768 v16384 ctx512",
+                "  * loaded by default by --triad-chat and --triad-once",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_model_list_in_colour_marks_the_default_in_emerald_and_is_never_purple() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        sample_models(&dir);
+        let entries = scan_models(&dir);
+        let coloured =
+            render_model_list("~/m", &entries, Some("triad-v06-phoenix2-qat.pqtt"), true);
+        assert!(coloured.contains(&format!("{EMERALD}{BOLD}*{RESET} triad-v06")));
+        assert_eq!(coloured.matches("*\x1b").count(), 1, "one marker only");
+        assert!(coloured.contains(&format!("{AMBER}(invalid header)")));
+        // Every colour sequence is one of the three Constellation colours, bold or reset.
+        for piece in coloured.split('\x1b').skip(1) {
+            let code = &piece[..=piece.find('m').unwrap()];
+            assert!(
+                [CYAN, EMERALD, AMBER, BOLD, RESET].contains(&format!("\x1b{code}").as_str()),
+                "unexpected colour {code:?}"
+            );
+        }
+        // Without the colour codes it is the plain table.
+        let mut stripped = coloured.clone();
+        for code in [CYAN, EMERALD, AMBER, BOLD, RESET] {
+            stripped = stripped.replace(code, "");
+        }
+        assert_eq!(
+            stripped,
+            render_model_list("~/m", &entries, Some("triad-v06-phoenix2-qat.pqtt"), false)
+        );
+    }
+
+    #[test]
+    fn an_empty_or_default_less_list_says_what_to_do() {
+        let none = render_model_list("~/m", &[], None, false);
+        assert!(none.contains("No .pqtt checkpoints") && none.contains("--triad-model"));
+        let odd = [ModelEntry {
+            name: "odd.pqtt".into(),
+            bytes: 748 * 1_048_576,
+            header: PqttHeader::parse(&header_bytes(GEM_FIELDS, 0)),
+        }];
+        let text = render_model_list("~/m", &odd, None, false);
+        assert!(
+            text.contains("    odd.pqtt  748 MB  Phoenix-2 ChatML"),
+            "{text}"
+        );
+        assert!(!text.contains('*') && text.contains("None of these is a default"));
+    }
+
+    #[test]
+    fn the_package_line_is_the_cargo_name_and_description_only() {
+        let manifest = r#"
+[workspace]
+members = ["a"]
+name = "not-the-package"
+
+[package]
+name = "smart-tree" # the crate
+version = "24.4.3"
+description = "A fast, \"AI-friendly\" tree\tviewer"
+authors = ["Someone Private <someone@example.org>"]
+repository = "https://example.org/private"
+
+[dependencies]
+name = "also-not-it"
+description = "nor this"
+"#;
+        assert_eq!(
+            package_summary(manifest).unwrap(),
+            "Cargo package: smart-tree - A fast, \"AI-friendly\" tree viewer"
+        );
+        assert_eq!(
+            package_summary("[package]\nname = 'lit'\ndescription = 'it''s'").unwrap(),
+            "Cargo package: lit - it"
+        );
+        assert_eq!(
+            package_summary("[package]\nname = \"solo\"\ndescription.workspace = true").unwrap(),
+            "Cargo package: solo"
+        );
+        // Multi-line descriptions are skipped rather than half-read.
+        assert_eq!(
+            package_summary("[package]\nname=\"m\"\ndescription = \"\"\"\nlong\n\"\"\"").unwrap(),
+            "Cargo package: m"
+        );
+        for nothing in [
+            "",
+            "[workspace]\nmembers = []",
+            "[package]\nversion = \"1\"",
+            "[package]\nname = 7",
+        ] {
+            assert_eq!(package_summary(nothing), None, "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn the_package_line_is_bounded_and_free_of_control_characters() {
+        let long = format!(
+            "[package]\nname = \"p\"\ndescription = \"{}\\u0007\"",
+            "héllo wörld ".repeat(60)
+        );
+        // An escape we do not decode drops the description, never lets it through raw.
+        assert_eq!(package_summary(&long).unwrap(), "Cargo package: p");
+        let long = format!(
+            "[package]\nname = \"p\"\ndescription = \"a\u{1b}[35mb {}\"",
+            "héllo wörld ".repeat(60)
+        );
+        let line = package_summary(&long).unwrap();
+        assert!(
+            line.len() <= PACKAGE_LINE_MAX_BYTES && line.len() > 150,
+            "{}",
+            line.len()
+        );
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.starts_with("Cargo package: p - a[35mb héllo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_context_takes_the_package_line_from_a_real_cargo_toml_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = "[package]\nname = \"proj\"\ndescription = \"Counts trees\"\n\n[dependencies]\nsecret-sauce = \"1\"\n";
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join("README.md"), "README-CANARY").unwrap();
+        let text = build_context(&root);
+        assert!(
+            text.contains("\nCargo package: proj - Counts trees\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("sauce") && !text.contains("CANARY"),
+            "{text}"
+        );
+
+        // A linked manifest is not followed.
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(root.join("Cargo.toml"), linked.join("Cargo.toml")).unwrap();
+        assert!(!build_context(&linked).contains("Cargo package"));
     }
 
     #[test]
@@ -820,6 +1477,11 @@ mod tests {
             assert!(coloured.contains(rgb), "{rgb}");
         }
         assert!(coloured.contains("--triad-context"));
+        assert!(plain.contains("Smart Tree × PQTRN Triad") && !plain.contains("Gem"));
+        for gem in ["/m/gem-1.7b-phoenix2-qat.pqtt", "gem-v02-spqt1.pqtt"] {
+            let text = banner(Path::new(gem), TriadSpeaker::Assistant, None, false);
+            assert!(text.contains("Smart Tree × PQTRN-Gem") && !text.contains("Triad"));
+        }
     }
 
     #[test]
@@ -851,6 +1513,22 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["st", "--triad-chat", "--triad-speaker", speaker]).unwrap();
             assert_eq!(cli.triad_speaker.as_arg(), speaker);
+        }
+    }
+
+    #[test]
+    fn the_cli_accepts_triad_list_alone() {
+        let cli = Cli::try_parse_from(["st", "--triad-list"]).unwrap();
+        assert!(cli.triad_list && !cli.triad_chat && cli.triad_once.is_none());
+        assert!(!Cli::try_parse_from(["st"]).unwrap().triad_list);
+        let bad: [&[&str]; 4] = [
+            &["st", "--triad-list", "--triad-chat"],
+            &["st", "--triad-list", "--triad-once", "hi"],
+            &["st", "--triad-list", "--triad-context"],
+            &["st", "--triad-list", "--triad-model", "/tmp/m.pqtt"],
+        ];
+        for args in bad {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
     }
 

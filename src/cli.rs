@@ -103,7 +103,7 @@ pub struct Cli {
     #[arg(long, exclusive = true, help_heading = "Interactive Modes")]
     pub terminal: bool,
 
-    /// Chat offline with the zero-float PQTRN Triad model (runs `pqtrn-sleep chat-v2`)
+    /// Chat offline with the zero-float PQTRN Triad or Gem model (runs `pqtrn-sleep chat-v2`)
     #[arg(long, group = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_chat: bool,
 
@@ -116,7 +116,16 @@ pub struct Cli {
     )]
     pub triad_once: Option<String>,
 
-    /// Triad checkpoint to load (default: newest in ~/.cache/pqtrn-triad-models)
+    /// List the Triad and Gem checkpoints in ~/.cache/pqtrn-triad-models
+    /// (size, format and shape from each file's header; `*` marks the default)
+    #[arg(
+        long,
+        conflicts_with_all = ["triad_chat", "triad_once"],
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_list: bool,
+
+    /// Triad or Gem checkpoint to load (default: newest in ~/.cache/pqtrn-triad-models)
     #[arg(
         long,
         value_name = "PATH",
@@ -138,7 +147,8 @@ pub struct Cli {
     pub triad_speaker: crate::triad_chat::TriadSpeaker,
 
     /// Give the Triad model a short outline of the target directory
-    /// (names and sizes only; hidden, env and secret-looking files are left out)
+    /// (names, sizes and the Cargo package name/description; hidden, env and
+    /// secret-looking files are left out)
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
