@@ -152,6 +152,20 @@ pub struct Cli {
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
+    /// Let the Triad or Gem model look things up in the offline Hutter Prize Wikipedia
+    /// index (enwik8.pqwk in ~/.cache/pqtrn-triad, then /data/corpus)
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_wiki: bool,
+
+    /// Offline Wikipedia index (.pqwk) to use; turns retrieval on by itself
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_wiki_file: Option<std::path::PathBuf>,
+
     /// Launch the PTY web dashboard (browser terminal + file browser).
     /// Separate port so it never collides with the HTTP daemon (28428).
     #[arg(

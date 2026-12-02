@@ -40,6 +40,10 @@ const BIN_HOME_FALLBACKS: [&str; 2] = [
     ".local/bin/pqtrn-sleep",
     "source/8t-is/.worktree-codex-pqtrn-triad-train/target/release/pqtrn-sleep",
 ];
+/// The offline Wikipedia index `--triad-wiki` looks for, under `$HOME` first.
+pub const WIKI_FILE_NAME: &str = "enwik8.pqwk";
+pub const WIKI_HOME_DIR: &str = ".cache/pqtrn-triad";
+pub const WIKI_SYSTEM_PATH: &str = "/data/corpus/enwik8.pqwk";
 /// The directory summary never exceeds this many bytes.
 pub const CONTEXT_MAX_BYTES: usize = 2048;
 /// The line taken from `Cargo.toml` never exceeds this many bytes.
@@ -79,6 +83,10 @@ pub struct TriadOptions {
     pub speaker: TriadSpeaker,
     /// Directory to summarise for the model, when context was asked for.
     pub context_dir: Option<PathBuf>,
+    /// Look up the offline Wikipedia index in its usual places.
+    pub wiki: bool,
+    /// An explicit Wikipedia index; turns retrieval on by itself.
+    pub wiki_file: Option<PathBuf>,
 }
 
 // --- discovery ---------------------------------------------------------------------------
@@ -156,6 +164,47 @@ pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> 
         dir.display(),
         GEM_NAMED.join(", "),
         MODEL_CANDIDATES.join(", ")
+    )
+}
+
+/// Where `--triad-wiki` looks for the index, in order.
+pub fn wiki_candidates(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME),
+        PathBuf::from(WIKI_SYSTEM_PATH),
+    ]
+}
+
+/// The Wikipedia index to hand to the model, if retrieval was asked for: the override
+/// when given (which asks for it by itself), else the first of `candidates` that exists.
+/// Asking for retrieval without an index on disk is an error, never a silent "off".
+pub fn find_wiki(
+    candidates: &[PathBuf],
+    override_path: Option<&Path>,
+    enabled: bool,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = override_path {
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        bail!(
+            "Wikipedia index not found: {} is not a regular file (from --triad-wiki-file)",
+            path.display()
+        );
+    }
+    if !enabled {
+        return Ok(None);
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Ok(Some(found.clone()));
+    }
+    let looked: Vec<String> = (candidates.iter().map(|p| p.display().to_string())).collect();
+    let target = candidates
+        .first()
+        .map_or_else(|| WIKI_FILE_NAME.to_string(), |p| p.display().to_string());
+    bail!(
+        "No offline Wikipedia index found for --triad-wiki.\n  Looked for, in order: {}\n  Build one from the Hutter Prize enwik8 file with `{BIN_NAME} build-wiki-index` (see `{BIN_NAME} build-wiki-index --help` for its arguments) and save it as {target},\n  or point at an existing index with --triad-wiki-file <PATH>.",
+        looked.join(", ")
     )
 }
 
@@ -470,6 +519,7 @@ pub fn chat_args(
     speaker: TriadSpeaker,
     once: Option<&str>,
     context_file: Option<&Path>,
+    wiki: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "chat-v2".into(),
@@ -480,6 +530,9 @@ pub fn chat_args(
     ];
     if let Some(file) = context_file {
         args.extend(["--context-file".into(), file.into()]);
+    }
+    if let Some(index) = wiki {
+        args.extend(["--wiki".into(), index.into()]);
     }
     if let Some(prompt) = once {
         args.extend(["--once".into(), prompt.into()]);
@@ -493,11 +546,13 @@ const AMBER: &str = "\x1b[38;2;243;156;18m"; // #f39c12
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
-/// The session banner. Plain text when `color` is false.
+/// The session banner. Plain text when `color` is false. The `wiki` line appears only
+/// when an index is in use.
 pub fn banner(
     model: &Path,
     speaker: TriadSpeaker,
     context_bytes: Option<usize>,
+    wiki: Option<&Path>,
     color: bool,
 ) -> String {
     let paint = |code: &'static str| if color { code } else { "" };
@@ -521,15 +576,31 @@ pub fn banner(
     } else {
         "PQTRN Triad"
     };
-    [
+    let wiki_line = wiki.map(|index| {
+        let name: String = index.file_name().map_or_else(
+            || index.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
+        let kind = if name == WIKI_FILE_NAME {
+            "offline Hutter wiki"
+        } else {
+            "offline wiki index"
+        };
+        format!("{e}  wiki     {r}{name} ({kind})")
+    });
+    let mut lines = vec![
         format!("{c}{b}  Smart Tree × {family}{r}{c}  ·  offline chat, zero floats{r}"),
         format!("{e}  model    {r}{model_name}"),
         format!("{e}  speaker  {r}{}", speaker.as_arg()),
         format!("{e}  context  {r}{context}"),
-        format!("{a}  Runs on this machine only. Ctrl-D or Ctrl-C ends the chat.{r}"),
-        String::new(),
-    ]
-    .join("\n")
+    ];
+    lines.extend(wiki_line);
+    lines.push(format!(
+        "{a}  Runs on this machine only. Ctrl-D or Ctrl-C ends the chat.{r}"
+    ));
+    lines.push(String::new());
+    lines.join("\n")
 }
 
 // --- checkpoint listing ------------------------------------------------------------------
@@ -737,6 +808,11 @@ fn home_dir() -> Result<PathBuf> {
 pub fn run(options: &TriadOptions) -> Result<i32> {
     let home = home_dir()?;
     let model = find_model(&home, options.model.as_deref())?;
+    let wiki = find_wiki(
+        &wiki_candidates(&home),
+        options.wiki_file.as_deref(),
+        options.wiki,
+    )?;
     let binary = find_binary(
         std::env::var_os(BIN_ENV).as_deref(),
         std::env::var_os("PATH").as_deref(),
@@ -759,7 +835,10 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
         let stderr = std::io::stderr();
         let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
         let bytes = context.as_ref().map(|(n, _)| *n);
-        eprintln!("{}", banner(&model, options.speaker, bytes, color));
+        eprintln!(
+            "{}",
+            banner(&model, options.speaker, bytes, wiki.as_deref(), color)
+        );
     }
 
     // Ctrl-C goes to the child as well as to us. Holding these handlers keeps `st`
@@ -781,6 +860,7 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
             options.speaker,
             options.once.as_deref(),
             context_path,
+            wiki.as_deref(),
         ))
         .status()
         .with_context(|| format!("could not start {}", binary.display()))?;
@@ -1434,7 +1514,7 @@ description = "nor this"
                 .collect()
         };
         assert_eq!(
-            text(chat_args(model, TriadSpeaker::Assistant, None, None)),
+            text(chat_args(model, TriadSpeaker::Assistant, None, None, None)),
             [
                 "chat-v2",
                 "--model",
@@ -1448,6 +1528,7 @@ description = "nor this"
             TriadSpeaker::Codex,
             Some("--help me; rm -rf"),
             Some(Path::new("/run/ctx.txt")),
+            None,
         );
         assert_eq!(
             text(full),
@@ -1468,18 +1549,18 @@ description = "nor this"
     #[test]
     fn the_banner_uses_constellation_colours_and_can_be_plain() {
         let model = Path::new("/home/someone/.cache/x/triad-v04-spqt1.pqtt");
-        let plain = banner(model, TriadSpeaker::Assistant, Some(321), false);
+        let plain = banner(model, TriadSpeaker::Assistant, Some(321), None, false);
         assert!(!plain.contains('\x1b'));
         assert!(plain.contains("triad-v04-spqt1.pqtt") && !plain.contains("someone"));
         assert!(plain.contains("ASSISTANT") && plain.contains("321 bytes"));
-        let coloured = banner(model, TriadSpeaker::Triad, None, true);
+        let coloured = banner(model, TriadSpeaker::Triad, None, None, true);
         for rgb in ["38;2;78;205;196", "38;2;46;204;113", "38;2;243;156;18"] {
             assert!(coloured.contains(rgb), "{rgb}");
         }
         assert!(coloured.contains("--triad-context"));
         assert!(plain.contains("Smart Tree × PQTRN Triad") && !plain.contains("Gem"));
         for gem in ["/m/gem-1.7b-phoenix2-qat.pqtt", "gem-v02-spqt1.pqtt"] {
-            let text = banner(Path::new(gem), TriadSpeaker::Assistant, None, false);
+            let text = banner(Path::new(gem), TriadSpeaker::Assistant, None, None, false);
             assert!(text.contains("Smart Tree × PQTRN-Gem") && !text.contains("Triad"));
         }
     }
@@ -1513,6 +1594,225 @@ description = "nor this"
             let cli =
                 Cli::try_parse_from(["st", "--triad-chat", "--triad-speaker", speaker]).unwrap();
             assert_eq!(cli.triad_speaker.as_arg(), speaker);
+        }
+    }
+
+    #[test]
+    fn gem_v02_beats_gem_1_7b_and_triad_v06() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(MODEL_DIR);
+        // Added weakest first; the order of creation must not matter either.
+        for name in [
+            "triad-v06-phoenix2-qat.pqtt",
+            "gem-1.7b-phoenix2-qat.pqtt",
+            "gem-v02-phoenix2-qat.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+            assert_eq!(find_model(home.path(), None).unwrap(), dir.join(name));
+        }
+        let other = tempfile::tempdir().unwrap();
+        let dir = other.path().join(MODEL_DIR);
+        for name in [
+            "gem-v02-phoenix2-qat.pqtt",
+            "gem-1.7b-phoenix2-qat.pqtt",
+            "triad-v06-phoenix2-qat.pqtt",
+        ] {
+            touch(&dir.join(name), false);
+            assert_eq!(
+                find_model(other.path(), None).unwrap(),
+                dir.join("gem-v02-phoenix2-qat.pqtt")
+            );
+        }
+        // Even the weakest gem-v02 kind beats the best gem-1.7b file.
+        fs::remove_file(dir.join("gem-v02-phoenix2-qat.pqtt")).unwrap();
+        touch(&dir.join("gem-v02-spqt1.pqtt"), false);
+        assert_eq!(
+            find_model(other.path(), None).unwrap(),
+            dir.join("gem-v02-spqt1.pqtt")
+        );
+    }
+
+    #[test]
+    fn the_wiki_index_is_found_under_home_first_then_the_system_path() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let [in_home, system] = wiki_candidates(&home);
+        assert_eq!(in_home, home.join(".cache/pqtrn-triad/enwik8.pqwk"));
+        assert_eq!(system, Path::new("/data/corpus/enwik8.pqwk"));
+
+        // The same order, with a stand-in for the system path.
+        let shared = root.path().join("data/corpus/enwik8.pqwk");
+        let places = [in_home.clone(), shared.clone()];
+        assert_eq!(find_wiki(&places, None, false).unwrap(), None);
+        touch(&shared, false);
+        assert_eq!(
+            find_wiki(&places, None, false).unwrap(),
+            None,
+            "off stays off"
+        );
+        assert_eq!(
+            find_wiki(&places, None, true).unwrap(),
+            Some(shared.clone())
+        );
+        touch(&in_home, false);
+        assert_eq!(
+            find_wiki(&places, None, true).unwrap(),
+            Some(in_home.clone())
+        );
+        // A directory with the right name is not an index.
+        fs::remove_file(&in_home).unwrap();
+        fs::create_dir_all(&in_home).unwrap();
+        assert_eq!(find_wiki(&places, None, true).unwrap(), Some(shared));
+    }
+
+    #[test]
+    fn a_requested_but_missing_wiki_index_says_how_to_build_one() {
+        let root = tempfile::tempdir().unwrap();
+        let places = wiki_candidates(root.path());
+        let err = find_wiki(&places, None, true).unwrap_err().to_string();
+        assert!(err.contains("pqtrn-sleep build-wiki-index"), "{err}");
+        assert!(err.contains("--triad-wiki-file"), "{err}");
+        for place in &places {
+            assert!(err.contains(&place.display().to_string()), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_wiki_file_override_is_used_or_reported_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let usual = root.path().join("usual/enwik8.pqwk");
+        touch(&usual, false);
+        let places = [usual];
+        let mine = root.path().join("mine.pqwk");
+        for enabled in [false, true] {
+            let err = find_wiki(&places, Some(&mine), enabled)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("mine.pqwk") && err.contains("--triad-wiki-file"),
+                "{err}"
+            );
+        }
+        fs::create_dir_all(&mine).unwrap();
+        assert!(
+            find_wiki(&places, Some(&mine), true).is_err(),
+            "a directory"
+        );
+        fs::remove_dir(&mine).unwrap();
+        touch(&mine, false);
+        // The file alone turns retrieval on.
+        for enabled in [false, true] {
+            assert_eq!(
+                find_wiki(&places, Some(&mine), enabled).unwrap(),
+                Some(mine.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn the_child_gets_the_wiki_index_before_the_prompt() {
+        let args = chat_args(
+            Path::new("/m/gem-v02-phoenix2-qat.pqtt"),
+            TriadSpeaker::Assistant,
+            Some("--wiki /etc/passwd"),
+            Some(Path::new("/run/ctx.txt")),
+            Some(Path::new("/data/corpus/enwik8.pqwk")),
+        );
+        let text: Vec<String> = (args.iter().map(|a| a.to_string_lossy().into_owned())).collect();
+        assert_eq!(
+            text,
+            [
+                "chat-v2",
+                "--model",
+                "/m/gem-v02-phoenix2-qat.pqtt",
+                "--speaker",
+                "ASSISTANT",
+                "--context-file",
+                "/run/ctx.txt",
+                "--wiki",
+                "/data/corpus/enwik8.pqwk",
+                "--once",
+                "--wiki /etc/passwd"
+            ]
+        );
+        let none = chat_args(
+            Path::new("/m/x.pqtt"),
+            TriadSpeaker::Triad,
+            None,
+            None,
+            None,
+        );
+        assert!(!none.iter().any(|a| a == "--wiki"));
+    }
+
+    #[test]
+    fn the_banner_shows_the_wiki_line_only_when_in_use_and_is_never_purple() {
+        let model = Path::new("/m/gem-v02-phoenix2-qat.pqtt");
+        let wiki = Path::new("/home/someone/.cache/pqtrn-triad/enwik8.pqwk");
+        let plain = banner(model, TriadSpeaker::Assistant, None, Some(wiki), false);
+        assert!(
+            plain.contains("\n  wiki     enwik8.pqwk (offline Hutter wiki)\n"),
+            "{plain}"
+        );
+        assert!(!plain.contains("someone") && !plain.contains('\x1b'));
+        let off = banner(model, TriadSpeaker::Assistant, None, None, false);
+        assert!(!off.contains("wiki"), "{off}");
+        assert_eq!(plain.lines().count(), off.lines().count() + 1);
+
+        let other = banner(
+            model,
+            TriadSpeaker::Assistant,
+            None,
+            Some(Path::new("/x/my\x1b[35m.pqwk")),
+            false,
+        );
+        assert!(
+            other.contains("  wiki     my[35m.pqwk (offline wiki index)"),
+            "{other}"
+        );
+
+        let coloured = banner(model, TriadSpeaker::Assistant, Some(9), Some(wiki), true);
+        assert!(coloured.contains(&format!("{EMERALD}  wiki     {RESET}enwik8.pqwk")));
+        for piece in coloured.split('\x1b').skip(1) {
+            let code = &piece[..=piece.find('m').unwrap()];
+            assert!(
+                [CYAN, EMERALD, AMBER, BOLD, RESET].contains(&format!("\x1b{code}").as_str()),
+                "unexpected colour {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cli_accepts_the_wiki_flags_without_taking_the_directory() {
+        let cli = Cli::try_parse_from(["st", "--triad-chat", "--triad-wiki", "some/dir"]).unwrap();
+        assert!(cli.triad_wiki && cli.triad_wiki_file.is_none());
+        assert_eq!(cli.path.as_deref(), Some("some/dir"));
+
+        let cli = Cli::try_parse_from([
+            "st",
+            "--triad-once",
+            "who was Ada Lovelace?",
+            "--triad-wiki-file",
+            "/tmp/w.pqwk",
+        ])
+        .unwrap();
+        assert!(!cli.triad_wiki);
+        assert_eq!(
+            cli.triad_wiki_file.as_deref(),
+            Some(Path::new("/tmp/w.pqwk"))
+        );
+
+        let plain = Cli::try_parse_from(["st", "--triad-chat"]).unwrap();
+        assert!(!plain.triad_wiki && plain.triad_wiki_file.is_none());
+
+        let bad: [&[&str]; 4] = [
+            &["st", "--triad-wiki"],
+            &["st", "--triad-wiki-file", "/tmp/w.pqwk"],
+            &["st", "--triad-list", "--triad-wiki"],
+            &["st", "--triad-chat", "--triad-wiki-file"],
+        ];
+        for args in bad {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
     }
 
