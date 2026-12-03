@@ -167,12 +167,77 @@ pub fn find_model(home: &Path, override_path: Option<&Path>) -> Result<PathBuf> 
     )
 }
 
-/// Where `--triad-wiki` looks for the index, in order.
-pub fn wiki_candidates(home: &Path) -> [PathBuf; 2] {
-    [
-        home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME),
-        PathBuf::from(WIKI_SYSTEM_PATH),
-    ]
+/// Splits `<prefix><digits><letters>.pqwk` into (version number, revision letters).
+fn parse_versioned_wiki<'a>(name: &'a str, prefix: &str) -> Option<(u64, &'a str)> {
+    let version = name.strip_prefix(prefix)?.strip_suffix(".pqwk")?;
+    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, revision) = version.split_at(digits);
+    if digits == 0 || !revision.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    Some((number.parse().ok()?, revision))
+}
+
+/// Highest versioned `gem-vNN.pqwk` under `~/.cache/pqtrn-triad/` or
+/// `~/.cache/gem-vNN-corpus/`. Within the same version, `~/.cache/pqtrn-triad/` wins.
+fn newest_versioned_wiki(home: &Path) -> Option<PathBuf> {
+    let mut best: Option<((u64, String), u8, PathBuf)> = None;
+    let mut consider = |path: PathBuf, priority: u8| {
+        if !path.is_file() {
+            return;
+        }
+        let Some((number, revision)) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| parse_versioned_wiki(n, GEM_PREFIX))
+        else {
+            return;
+        };
+        let version = (number, revision.to_string());
+        let better = match &best {
+            None => true,
+            Some((v, p, _)) => version > *v || (version == *v && priority < *p),
+        };
+        if better {
+            best = Some((version, priority, path));
+        }
+    };
+    let triad_dir = home.join(WIKI_HOME_DIR);
+    if let Ok(entries) = fs::read_dir(&triad_dir) {
+        for entry in entries.flatten() {
+            consider(entry.path(), 0);
+        }
+    }
+    let cache_dir = home.join(".cache");
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let dir_name = entry.file_name();
+            let Some(name) = dir_name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix("-corpus") else {
+                continue;
+            };
+            if !stem.starts_with(GEM_PREFIX) {
+                continue;
+            }
+            consider(entry.path().join(format!("{stem}.pqwk")), 1);
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
+/// Where `--triad-wiki` looks for the index, in order: newest `gem-vNN.pqwk` under
+/// `$HOME/.cache/pqtrn-triad` (or `$HOME/.cache/gem-vNN-corpus`), then `enwik8.pqwk`
+/// under `$HOME/.cache/pqtrn-triad`, then `/data/corpus/enwik8.pqwk`.
+pub fn wiki_candidates(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(gem_wiki) = newest_versioned_wiki(home) {
+        out.push(gem_wiki);
+    }
+    out.push(home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME));
+    out.push(PathBuf::from(WIKI_SYSTEM_PATH));
+    out
 }
 
 /// The Wikipedia index to hand to the model, if retrieval was asked for: the override
@@ -584,6 +649,8 @@ pub fn banner(
         let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
         let kind = if name == WIKI_FILE_NAME {
             "offline Hutter wiki"
+        } else if parse_versioned_wiki(&name, GEM_PREFIX).is_some() {
+            "offline Gem reference index"
         } else {
             "offline wiki index"
         };
@@ -1636,9 +1703,15 @@ description = "nor this"
     fn the_wiki_index_is_found_under_home_first_then_the_system_path() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
-        let [in_home, system] = wiki_candidates(&home);
-        assert_eq!(in_home, home.join(".cache/pqtrn-triad/enwik8.pqwk"));
-        assert_eq!(system, Path::new("/data/corpus/enwik8.pqwk"));
+        let places = wiki_candidates(&home);
+        assert_eq!(
+            places,
+            vec![
+                home.join(".cache/pqtrn-triad/enwik8.pqwk"),
+                PathBuf::from("/data/corpus/enwik8.pqwk"),
+            ]
+        );
+        let in_home = places[0].clone();
 
         // The same order, with a stand-in for the system path.
         let shared = root.path().join("data/corpus/enwik8.pqwk");
@@ -1663,6 +1736,53 @@ description = "nor this"
         fs::remove_file(&in_home).unwrap();
         fs::create_dir_all(&in_home).unwrap();
         assert_eq!(find_wiki(&places, None, true).unwrap(), Some(shared));
+    }
+
+    #[test]
+    fn versioned_gem_wiki_beats_enwik8_and_picks_highest_version() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let triad_dir = home.join(".cache/pqtrn-triad");
+        let enwik8 = triad_dir.join("enwik8.pqwk");
+        let v02 = triad_dir.join("gem-v02.pqwk");
+        let v03 = triad_dir.join("gem-v03.pqwk");
+        let v03_corpus = home.join(".cache/gem-v03-corpus/gem-v03.pqwk");
+        let v04_corpus = home.join(".cache/gem-v04-corpus/gem-v04.pqwk");
+
+        touch(&enwik8, false);
+        assert_eq!(
+            find_wiki(&wiki_candidates(&home), None, true).unwrap(),
+            Some(enwik8.clone())
+        );
+
+        touch(&v02, false);
+        assert_eq!(
+            find_wiki(&wiki_candidates(&home), None, true).unwrap(),
+            Some(v02)
+        );
+
+        // Same version in both locations prefers ~/.cache/pqtrn-triad.
+        touch(&v03_corpus, false);
+        touch(&v03, false);
+        assert_eq!(
+            find_wiki(&wiki_candidates(&home), None, true).unwrap(),
+            Some(v03.clone())
+        );
+
+        // Higher version in ~/.cache/gem-vNN-corpus wins over lower version.
+        touch(&v04_corpus, false);
+        assert_eq!(
+            find_wiki(&wiki_candidates(&home), None, true).unwrap(),
+            Some(v04_corpus)
+        );
+
+        // Banner labels versioned gem-vNN.pqwk cleanly without purple.
+        let model = Path::new("/m/gem-v03-phoenix2-qat.pqtt");
+        let plain = banner(model, TriadSpeaker::Assistant, None, Some(&v03), false);
+        assert!(
+            plain.contains("\n  wiki     gem-v03.pqwk (offline Gem reference index)\n"),
+            "{plain}"
+        );
     }
 
     #[test]

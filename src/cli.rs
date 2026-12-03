@@ -152,8 +152,8 @@ pub struct Cli {
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
-    /// Let the Triad or Gem model look things up in the offline Hutter Prize Wikipedia
-    /// index (enwik8.pqwk in ~/.cache/pqtrn-triad, then /data/corpus)
+    /// Let the Triad or Gem model look things up in the offline reference index
+    /// (newest gem-vNN.pqwk or enwik8.pqwk in ~/.cache/pqtrn-triad, then /data/corpus)
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_wiki: bool,
 
