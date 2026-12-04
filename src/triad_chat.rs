@@ -373,21 +373,16 @@ pub fn effective_ctx(model: &Path, requested: Option<usize>) -> Result<Option<us
         }
         return Ok(Some(n));
     }
-    let Ok(mut file) = fs::File::open(model) else {
+    let Some(hdr) = PqttHeader::from_path(model) else {
         return Ok(None);
     };
-    let mut buf = [0u8; HEADER_BYTES];
-    if file.read_exact(&mut buf).is_err() {
-        return Ok(None);
-    }
-    let Some(hdr) = PqttHeader::parse(&buf) else {
-        return Ok(None);
-    };
-    if hdr.flags == 2 && (hdr.ctx as usize) < DEFAULT_CHATML_CTX {
-        let kv_bytes = (hdr.layers as u64) * (DEFAULT_CHATML_CTX as u64) * (hdr.d as u64) * 8;
-        if kv_bytes <= 1024 << 20 {
-            return Ok(Some(DEFAULT_CHATML_CTX));
-        }
+    if hdr.flags == 2
+        && (hdr.ctx as usize) < DEFAULT_CHATML_CTX
+        && hdr
+            .kv_bytes(DEFAULT_CHATML_CTX as u32)
+            .is_some_and(|n| n <= 1 << 30)
+    {
+        return Ok(Some(DEFAULT_CHATML_CTX));
     }
     Ok(None)
 }
@@ -1102,7 +1097,23 @@ pub fn banner_full(
 pub const HEADER_BYTES: usize = 48;
 const HEADER_MAGIC: &[u8; 8] = b"PQTT02\0\0";
 
-/// The `PQTT02` header: an 8-byte magic followed by ten little-endian `u32` fields.
+const WIDE_MAGIC: &[u8; 8] = b"PQTT03\0\0";
+const MAX_LAYERS: usize = 80;
+const ROPE_MASK: u32 = 4;
+
+/// PQTT03 fields that follow the common 48-byte header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PqttExtension {
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub eps_den: u32,
+    pub options: u32,
+    pub llama_scale: u32,
+    pub tokenizer_variant: u32,
+    pub tokenizer_word_count: u32,
+}
+
+/// Checkpoint metadata available before reading the vocabulary or weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PqttHeader {
     pub version: u32,
@@ -1115,32 +1126,107 @@ pub struct PqttHeader {
     pub planes: u32,
     pub rope_theta: u32,
     pub flags: u32,
+    pub extension: Option<PqttExtension>,
 }
 
 impl PqttHeader {
-    /// Reads the header from the first [`HEADER_BYTES`] bytes of a file. Too few bytes
-    /// or a different magic give `None`.
+    /// Parses the common header, version-specific fields and optional layer mask.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.get(..HEADER_BYTES)?;
-        if &bytes[..8] != HEADER_MAGIC {
-            return None;
+        Self::read(bytes)
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        Self::read(fs::File::open(path).ok()?)
+    }
+
+    fn read(mut reader: impl Read) -> Option<Self> {
+        fn words<const N: usize>(reader: &mut impl Read) -> Option<[u32; N]> {
+            let mut fields = [[0; 4]; N];
+            reader.read_exact(fields.as_flattened_mut()).ok()?;
+            Some(fields.map(u32::from_le_bytes))
         }
-        let field = |index: usize| {
-            let at = 8 + index * 4;
-            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+
+        let mut magic = [0; 8];
+        reader.read_exact(&mut magic).ok()?;
+        let [version, vocab, d, layers, heads, ff, ctx, planes, rope_theta, flags] =
+            words(&mut reader)?;
+        let extension = match (&magic, version) {
+            (HEADER_MAGIC, 2) => None,
+            (WIDE_MAGIC, 3) => {
+                let [kv_heads, head_dim, eps_den, options, llama_scale, tokenizer_variant, tokenizer_word_count] =
+                    words(&mut reader)?;
+                Some(PqttExtension {
+                    kv_heads,
+                    head_dim,
+                    eps_den,
+                    options,
+                    llama_scale,
+                    tokenizer_variant,
+                    tokenizer_word_count,
+                })
+            }
+            _ => return None,
         };
-        Some(Self {
-            version: field(0),
-            vocab: field(1),
-            d: field(2),
-            layers: field(3),
-            heads: field(4),
-            ff: field(5),
-            ctx: field(6),
-            planes: field(7),
-            rope_theta: field(8),
-            flags: field(9),
-        })
+        let header = Self {
+            version,
+            vocab,
+            d,
+            layers,
+            heads,
+            ff,
+            ctx,
+            planes,
+            rope_theta,
+            flags,
+            extension,
+        };
+        if let Some(ext) = extension {
+            if !header.valid_wide(ext) {
+                return None;
+            }
+            if ext.options & ROPE_MASK != 0 {
+                let mut buf = [0; MAX_LAYERS];
+                let mask = buf.get_mut(..layers as usize)?;
+                reader.read_exact(mask).ok()?;
+                if mask.iter().any(|&v| v > 1) {
+                    return None;
+                }
+            }
+        }
+        Some(header)
+    }
+
+    // Match pqtrn-sleep's PQTT03 Shape::validate and Model::decode header checks.
+    fn valid_wide(&self, ext: PqttExtension) -> bool {
+        (1..=262144).contains(&self.vocab)
+            && (1..=8192).contains(&self.d)
+            && (1..=MAX_LAYERS as u32).contains(&self.layers)
+            && (1..=32768).contains(&self.ff)
+            && (1..=4096).contains(&self.ctx)
+            && matches!(ext.head_dim, 64 | 128)
+            && self.heads.checked_mul(ext.head_dim) == Some(self.d)
+            && ext.kv_heads != 0
+            && self.heads.is_multiple_of(ext.kv_heads)
+            && self.kv_bytes(self.ctx).is_some_and(|n| n <= 1 << 30)
+            && matches!(ext.eps_den, 100_000 | 1_000_000)
+            && (1..=2).contains(&self.planes)
+            && (1..=10_000_000).contains(&self.rope_theta)
+            && (1..=2).contains(&self.flags)
+            && ext.options & !(1 | 2 | ROPE_MASK) == 0
+            && matches!(ext.llama_scale, 0 | 8 | 32)
+            && ext.tokenizer_variant <= 2
+            && (1..=self.vocab).contains(&ext.tokenizer_word_count)
+            && (self.flags != 1 || (ext.tokenizer_word_count >= 256 && ext.tokenizer_variant == 0))
+    }
+
+    fn kv_bytes(&self, ctx: u32) -> Option<u64> {
+        let width = self.extension.map_or(u64::from(self.d), |ext| {
+            u64::from(ext.kv_heads) * u64::from(ext.head_dim)
+        });
+        width
+            .checked_mul(u64::from(self.layers))?
+            .checked_mul(u64::from(ctx))?
+            .checked_mul(8)
     }
 
     /// Weight packing and prompt format, such as `Phoenix-2 ChatML`.
@@ -1153,6 +1239,9 @@ impl PqttHeader {
         match self.flags {
             0 => planes,
             1 => format!("{planes} Triad"),
+            2 if self.extension.is_some_and(|ext| ext.tokenizer_variant == 2) => {
+                format!("{planes} Llama tokenizer")
+            }
             2 => format!("{planes} ChatML"),
             n => format!("{planes} flags={n}"),
         }
@@ -1172,12 +1261,11 @@ impl PqttHeader {
 pub struct ModelEntry {
     pub name: String,
     pub bytes: u64,
-    /// `None` when the file is too short or does not start with the `PQTT02` magic.
+    /// `None` for an unreadable, incomplete or unsupported header.
     pub header: Option<PqttHeader>,
 }
 
-/// Every regular `.pqtt` file in `dir`, by name. Only the first [`HEADER_BYTES`] bytes of
-/// each file are read; an unreadable or damaged file is listed with no header.
+/// Every regular `.pqtt` file in `dir`, by name. Reads only the header and optional mask.
 pub fn scan_models(dir: &Path) -> Vec<ModelEntry> {
     let mut entries: Vec<ModelEntry> = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -1191,13 +1279,10 @@ pub fn scan_models(dir: &Path) -> Vec<ModelEntry> {
         if !name.ends_with(".pqtt") || !meta.is_file() {
             continue;
         }
-        let mut head = Vec::with_capacity(HEADER_BYTES);
-        let read = fs::File::open(&path)
-            .and_then(|file| file.take(HEADER_BYTES as u64).read_to_end(&mut head));
         entries.push(ModelEntry {
             name,
             bytes: meta.len(),
-            header: read.ok().and_then(|_| PqttHeader::parse(&head)),
+            header: PqttHeader::from_path(&path),
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1304,7 +1389,12 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     let wikis = find_wiki_chain(&home, options.wiki_file.as_deref(), options.wiki)?;
     let ctx = effective_ctx(&model, options.ctx)?;
     let temp_dir = private_temp_dir();
-    let memory = prepare_memory(&home, options.memory_file.as_deref(), options.memory, &temp_dir)?;
+    let memory = prepare_memory(
+        &home,
+        options.memory_file.as_deref(),
+        options.memory,
+        &temp_dir,
+    )?;
     let wave = find_wave_memory(&home, options.wave_file.as_deref(), options.wave)?;
     let binary = find_binary(
         std::env::var_os(BIN_ENV).as_deref(),
@@ -1557,6 +1647,7 @@ mod tests {
             triad,
             PqttHeader {
                 version: 2,
+                extension: None,
                 vocab: 16384,
                 d: 768,
                 layers: 12,
@@ -1588,7 +1679,9 @@ mod tests {
             "7 planes flags=9"
         );
         // The largest values do not overflow anything.
-        let max = PqttHeader::parse(&header_bytes([u32::MAX; 10], 0)).unwrap();
+        let mut fields = [u32::MAX; 10];
+        fields[0] = 2;
+        let max = PqttHeader::parse(&header_bytes(fields, 0)).unwrap();
         assert!(max.shape().contains("ctx4294967295"));
     }
 
@@ -1609,6 +1702,133 @@ mod tests {
             bad[..8].copy_from_slice(magic);
             assert_eq!(PqttHeader::parse(&bad), None, "{magic:?}");
         }
+    }
+
+    // Grouped attention, padded embedding vocabulary, optional QKV bias and untied head.
+    const WIDE_FIELDS: [u32; 17] = [
+        3, 131072, 4096, 32, 32, 12288, 1024, 2, 500000, 2, 8, 128, 1000000, 3, 32, 1, 130000,
+    ];
+
+    fn wide_bytes(fields: [u32; 17]) -> Vec<u8> {
+        let mut bytes = WIDE_MAGIC.to_vec();
+        bytes.extend(fields.into_iter().flat_map(u32::to_le_bytes));
+        bytes
+    }
+
+    #[test]
+    fn pqtt03_extension_and_mask_end_at_the_vocabulary() {
+        for masked in [false, true] {
+            let mut fields = WIDE_FIELDS;
+            if masked {
+                fields[13] |= ROPE_MASK;
+            }
+            let mut bytes = wide_bytes(fields);
+            if masked {
+                bytes.extend((0..fields[3]).map(|i| (i % 2) as u8));
+            }
+            for cut in 0..bytes.len() {
+                assert_eq!(PqttHeader::parse(&bytes[..cut]), None, "length {cut}");
+            }
+            bytes.extend(b"vocabulary");
+            let mut reader = bytes.as_slice();
+            let hdr = PqttHeader::read(&mut reader).unwrap();
+            assert_eq!(reader, b"vocabulary");
+            assert_eq!(hdr.version, 3);
+            assert_eq!(
+                hdr.extension,
+                Some(PqttExtension {
+                    kv_heads: 8,
+                    head_dim: 128,
+                    eps_den: 1_000_000,
+                    options: fields[13],
+                    llama_scale: 32,
+                    tokenizer_variant: 1,
+                    tokenizer_word_count: 130000,
+                })
+            );
+            if masked {
+                bytes[76 + fields[3] as usize - 1] = 2;
+                assert_eq!(PqttHeader::parse(&bytes), None);
+            }
+        }
+    }
+
+    #[test]
+    fn magic_and_version_must_agree_and_wide_fields_must_be_consistent() {
+        let mut v2 = header_bytes(TRIAD_FIELDS, 100);
+        v2[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(PqttHeader::parse(&v2), None);
+        for (index, invalid) in [
+            (0, 2),
+            (1, 262145),
+            (2, 4095),
+            (3, 81),
+            (4, u32::MAX),
+            (5, 0),
+            (6, 4097),
+            (7, 3),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (10, 3),
+            (11, 32),
+            (12, 10),
+            (13, 8),
+            (14, 16),
+            (15, 3),
+            (16, 0),
+            (16, 131073),
+            (9, 1), // Tagged prompts require the Smol tokenizer.
+        ] {
+            let mut fields = WIDE_FIELDS;
+            fields[index] = invalid;
+            assert_eq!(
+                PqttHeader::parse(&wide_bytes(fields)),
+                None,
+                "field {index} = {invalid}"
+            );
+        }
+        let mut fields = WIDE_FIELDS;
+        fields[10] = fields[4];
+        fields[6] = 1025; // One position over the 1 GiB KV budget.
+        assert_eq!(PqttHeader::parse(&wide_bytes(fields)), None);
+        fields = WIDE_FIELDS;
+        fields[9] = 1;
+        fields[15] = 0;
+        fields[16] = 255;
+        assert_eq!(PqttHeader::parse(&wide_bytes(fields)), None);
+        fields[16] = 256;
+        assert!(PqttHeader::parse(&wide_bytes(fields)).is_some());
+    }
+
+    #[test]
+    fn listing_and_context_selection_read_the_full_grouped_header() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("grouped.pqtt");
+        let mut fields = WIDE_FIELDS;
+        fields[13] |= ROPE_MASK;
+        let checkpoint = |fields: [u32; 17]| {
+            let mut bytes = wide_bytes(fields);
+            bytes.extend(vec![1; fields[3] as usize]);
+            bytes
+        };
+        fs::write(&path, checkpoint(fields)).unwrap();
+        let entries = scan_models(root.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].header.unwrap().format(), "Phoenix-2 ChatML");
+        assert_eq!(
+            effective_ctx(&path, None).unwrap(),
+            Some(DEFAULT_CHATML_CTX)
+        );
+
+        fields[10] = fields[4]; // Full attention fits at 1024 but not at 2048.
+        fs::write(&path, checkpoint(fields)).unwrap();
+        assert!(scan_models(root.path())[0].header.is_some());
+        assert_eq!(effective_ctx(&path, None).unwrap(), None);
+
+        fs::write(&path, wide_bytes(fields)).unwrap(); // Missing the promised mask.
+        assert!(scan_models(root.path())[0].header.is_none());
+        assert_eq!(effective_ctx(&path, None).unwrap(), None);
     }
 
     fn sample_models(dir: &Path) {
@@ -2549,7 +2769,9 @@ description = "nor this"
             "2048",
         ])
         .unwrap();
-        assert!(cli.triad_wiki && cli.triad_memory && cli.triad_wave && cli.triad_ctx == Some(2048));
+        assert!(
+            cli.triad_wiki && cli.triad_memory && cli.triad_wave && cli.triad_ctx == Some(2048)
+        );
 
         let wave_path = root.path().join(".cache/pqtrn-triad/experience.pqwv");
         assert!(find_wave_memory(root.path(), None, true).is_err());
