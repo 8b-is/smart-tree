@@ -47,6 +47,7 @@ pub const WIKI_HOME_DIR: &str = ".cache/pqtrn-triad";
 pub const WIKI_SYSTEM_PATH: &str = "/data/corpus/enwik8.pqwk";
 pub const SIMPLE_WIKI_SYSTEM_PATH: &str = "/data/corpus/simplewiki.pqwk";
 pub const MEMORY_M8_REL: &str = ".st/memories.m8";
+pub const WAVE_FILE_NAME: &str = "experience.pqwv";
 /// Default runtime KV window for ChatML checkpoints (`flags == 2`) via integer RoPE extension.
 pub const DEFAULT_CHATML_CTX: usize = 2048;
 /// The directory summary never exceeds this many bytes.
@@ -98,6 +99,10 @@ pub struct TriadOptions {
     pub memory_file: Option<PathBuf>,
     /// Optional runtime KV context length override (`1..=4096`).
     pub ctx: Option<usize>,
+    /// Attach the PQWV01 temporal-spatial wave memory (`~/.cache/pqtrn-triad/experience.pqwv`).
+    pub wave: bool,
+    /// Explicit PQWV01 wave memory file; turns wave recall on by itself.
+    pub wave_file: Option<PathBuf>,
 }
 
 // --- discovery ---------------------------------------------------------------------------
@@ -326,6 +331,36 @@ pub fn find_wiki_chain(
     let fallback = wiki_candidates(home);
     find_wiki(&fallback, None, true)?;
     Ok(Vec::new())
+}
+
+/// Locate the PQWV01 temporal-spatial wave memory file (`--triad-wave-file` or
+/// `~/.cache/pqtrn-triad/experience.pqwv` when `--triad-wave` is set).
+pub fn find_wave_memory(
+    home: &Path,
+    override_path: Option<&Path>,
+    enabled: bool,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = override_path {
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        bail!(
+            "Wave memory not found: {} is not a regular file (from --triad-wave-file)",
+            path.display()
+        );
+    }
+    if !enabled {
+        return Ok(None);
+    }
+    let default_path = home.join(WIKI_HOME_DIR).join(WAVE_FILE_NAME);
+    if default_path.is_file() {
+        return Ok(Some(default_path));
+    }
+    bail!(
+        "No PQWV01 wave memory found at {} for --triad-wave.\n  Build one with `pqtrn-sleep build-wave-memory --tsv <FILE> --out {}` or pass --triad-wave-file <PATH>.",
+        default_path.display(),
+        default_path.display()
+    )
 }
 
 /// Effective runtime KV window (`--ctx`) for `model`: honors explicit overrides (`1..=4096`),
@@ -930,6 +965,28 @@ pub fn chat_args_full(
     args
 }
 
+/// Complete argument builder including `--wave-memory`.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_args_with_wave(
+    model: &Path,
+    speaker: TriadSpeaker,
+    once: Option<&str>,
+    context_file: Option<&Path>,
+    wikis: &[PathBuf],
+    memory: Option<&Path>,
+    wave_memory: Option<&Path>,
+    ctx: Option<usize>,
+) -> Vec<OsString> {
+    let mut args = chat_args_full(model, speaker, None, context_file, wikis, memory, ctx);
+    if let Some(wave) = wave_memory {
+        args.extend(["--wave-memory".into(), wave.into()]);
+    }
+    if let Some(prompt) = once {
+        args.extend(["--once".into(), prompt.into()]);
+    }
+    args
+}
+
 const CYAN: &str = "\x1b[38;2;78;205;196m"; // #4ecdc4
 const EMERALD: &str = "\x1b[38;2;46;204;113m"; // #2ecc71
 const AMBER: &str = "\x1b[38;2;243;156;18m"; // #f39c12
@@ -1248,6 +1305,7 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     let ctx = effective_ctx(&model, options.ctx)?;
     let temp_dir = private_temp_dir();
     let memory = prepare_memory(&home, options.memory_file.as_deref(), options.memory, &temp_dir)?;
+    let wave = find_wave_memory(&home, options.wave_file.as_deref(), options.wave)?;
     let binary = find_binary(
         std::env::var_os(BIN_ENV).as_deref(),
         std::env::var_os("PATH").as_deref(),
@@ -1268,18 +1326,31 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
         let stderr = std::io::stderr();
         let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
         let bytes = context.as_ref().map(|(n, _)| *n);
-        eprintln!(
-            "{}",
-            banner_full(
-                &model,
-                options.speaker,
-                bytes,
-                &wikis,
-                memory.as_ref(),
-                ctx,
-                color
-            )
+        let mut rendered = banner_full(
+            &model,
+            options.speaker,
+            bytes,
+            &wikis,
+            memory.as_ref(),
+            ctx,
+            color,
         );
+        if let Some(wp) = &wave {
+            let name = wp.file_name().map_or_else(
+                || wp.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
+            let (e, r) = if color { (EMERALD, RESET) } else { ("", "") };
+            let line = format!("{e}  wave     {r}{clean} (PQWV01 temporal-spatial wave memory)\n");
+            if let Some(pos) = rendered.rfind("  Runs on this machine only.") {
+                let line_start = rendered[..pos].rfind('\n').map_or(0, |i| i + 1);
+                rendered.insert_str(line_start, &line);
+            } else {
+                rendered.push_str(&line);
+            }
+        }
+        eprintln!("{rendered}");
     }
 
     // Ctrl-C goes to the child as well as to us. Holding these handlers keeps `st`
@@ -1296,13 +1367,14 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     });
 
     let status = Command::new(&binary)
-        .args(chat_args_full(
+        .args(chat_args_with_wave(
             &model,
             options.speaker,
             options.once.as_deref(),
             context_path,
             &wikis,
             memory_path,
+            wave.as_deref(),
             ctx,
         ))
         .status()
@@ -2472,10 +2544,36 @@ description = "nor this"
             "--triad-chat",
             "--triad-wiki",
             "--triad-memory",
+            "--triad-wave",
             "--triad-ctx",
             "2048",
         ])
         .unwrap();
-        assert!(cli.triad_wiki && cli.triad_memory && cli.triad_ctx == Some(2048));
+        assert!(cli.triad_wiki && cli.triad_memory && cli.triad_wave && cli.triad_ctx == Some(2048));
+
+        let wave_path = root.path().join(".cache/pqtrn-triad/experience.pqwv");
+        assert!(find_wave_memory(root.path(), None, true).is_err());
+        touch(&wave_path, false);
+        assert_eq!(
+            find_wave_memory(root.path(), None, true).unwrap(),
+            Some(wave_path.clone())
+        );
+        let args = chat_args_with_wave(
+            &model,
+            TriadSpeaker::Assistant,
+            Some("hi"),
+            None,
+            &[],
+            None,
+            Some(&wave_path),
+            Some(2048),
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text
+            .windows(2)
+            .any(|w| w[0] == "--wave-memory" && w[1].ends_with("experience.pqwv")));
     }
 }

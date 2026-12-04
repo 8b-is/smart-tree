@@ -86,6 +86,8 @@ async fn main() -> Result<()> {
             memory: cli.triad_memory,
             memory_file: cli.triad_memory_file.clone(),
             ctx: cli.triad_ctx,
+            wave: cli.triad_wave,
+            wave_file: cli.triad_wave_file.clone(),
         };
         match st::triad_chat::run(&options) {
             Ok(code) => std::process::exit(code),

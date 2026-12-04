@@ -190,6 +190,20 @@ pub struct Cli {
     )]
     pub triad_ctx: Option<usize>,
 
+    /// Attach the PQWV01 temporal-spatial wave memory (~/.cache/pqtrn-triad/experience.pqwv)
+    /// with salience-based forgetting and cross-domain wave interference
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_wave: bool,
+
+    /// Explicit PQWV01 temporal-spatial wave memory file (.pqwv); turns wave recall on
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_wave_file: Option<std::path::PathBuf>,
+
     /// Launch the PTY web dashboard (browser terminal + file browser).
     /// Separate port so it never collides with the HTTP daemon (28428).
     #[arg(
