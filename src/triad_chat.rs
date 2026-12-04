@@ -40,10 +40,15 @@ const BIN_HOME_FALLBACKS: [&str; 2] = [
     ".local/bin/pqtrn-sleep",
     "source/8t-is/.worktree-codex-pqtrn-triad-train/target/release/pqtrn-sleep",
 ];
-/// The offline Wikipedia index `--triad-wiki` looks for, under `$HOME` first.
+/// The offline Wikipedia / world index names `--triad-wiki` looks for under `$HOME` first.
 pub const WIKI_FILE_NAME: &str = "enwik8.pqwk";
+pub const SIMPLE_WIKI_FILE_NAME: &str = "simplewiki.pqwk";
 pub const WIKI_HOME_DIR: &str = ".cache/pqtrn-triad";
 pub const WIKI_SYSTEM_PATH: &str = "/data/corpus/enwik8.pqwk";
+pub const SIMPLE_WIKI_SYSTEM_PATH: &str = "/data/corpus/simplewiki.pqwk";
+pub const MEMORY_M8_REL: &str = ".st/memories.m8";
+/// Default runtime KV window for ChatML checkpoints (`flags == 2`) via integer RoPE extension.
+pub const DEFAULT_CHATML_CTX: usize = 2048;
 /// The directory summary never exceeds this many bytes.
 pub const CONTEXT_MAX_BYTES: usize = 2048;
 /// The line taken from `Cargo.toml` never exceeds this many bytes.
@@ -83,10 +88,16 @@ pub struct TriadOptions {
     pub speaker: TriadSpeaker,
     /// Directory to summarise for the model, when context was asked for.
     pub context_dir: Option<PathBuf>,
-    /// Look up the offline Wikipedia index in its usual places.
+    /// Look up chained offline reference indexes (newest `gem-vNN.pqwk` + world wiki).
     pub wiki: bool,
-    /// An explicit Wikipedia index; turns retrieval on by itself.
+    /// An explicit reference index (.pqwk); turns retrieval on by itself.
     pub wiki_file: Option<PathBuf>,
+    /// Attach Smart Tree's MEM|8 wave memories (`~/.st/memories.m8`) for associative recall.
+    pub memory: bool,
+    /// An explicit `.m8` bank or `.pqwk` memory index; turns memory recall on by itself.
+    pub memory_file: Option<PathBuf>,
+    /// Optional runtime KV context length override (`1..=4096`).
+    pub ctx: Option<usize>,
 }
 
 // --- discovery ---------------------------------------------------------------------------
@@ -271,6 +282,79 @@ pub fn find_wiki(
         "No offline Wikipedia index found for --triad-wiki.\n  Looked for, in order: {}\n  Build one from the Hutter Prize enwik8 file with `{BIN_NAME} build-wiki-index` (see `{BIN_NAME} build-wiki-index --help` for its arguments) and save it as {target},\n  or point at an existing index with --triad-wiki-file <PATH>.",
         looked.join(", ")
     )
+}
+
+/// Ordered list of offline reference indexes to chain for `--triad-wiki`:
+/// 1. Explicit `--triad-wiki-file <PATH>` alone when specified.
+/// 2. Otherwise when `enabled`: newest `gem-vNN.pqwk` (8b-is / Flyxion / g8t.is) followed by
+///    a world Wikipedia index (`simplewiki.pqwk` preferred, else `enwik8.pqwk`).
+pub fn find_wiki_chain(
+    home: &Path,
+    override_path: Option<&Path>,
+    enabled: bool,
+) -> Result<Vec<PathBuf>> {
+    if let Some(path) = override_path {
+        if path.is_file() {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        bail!(
+            "Wikipedia index not found: {} is not a regular file (from --triad-wiki-file)",
+            path.display()
+        );
+    }
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let mut chain = Vec::new();
+    if let Some(gem_wiki) = newest_versioned_wiki(home) {
+        chain.push(gem_wiki);
+    }
+    let world_candidates = [
+        home.join(WIKI_HOME_DIR).join(SIMPLE_WIKI_FILE_NAME),
+        PathBuf::from(SIMPLE_WIKI_SYSTEM_PATH),
+        home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME),
+        PathBuf::from(WIKI_SYSTEM_PATH),
+    ];
+    if let Some(world) = world_candidates.iter().find(|p| p.is_file()) {
+        if !chain.iter().any(|existing| existing == world) {
+            chain.push(world.clone());
+        }
+    }
+    if !chain.is_empty() {
+        return Ok(chain);
+    }
+    let fallback = wiki_candidates(home);
+    find_wiki(&fallback, None, true)?;
+    Ok(Vec::new())
+}
+
+/// Effective runtime KV window (`--ctx`) for `model`: honors explicit overrides (`1..=4096`),
+/// or automatically lifts ChatML (`flags == 2`) checkpoints from `ctx < 2048` up to `2048`
+/// via integer RoPE extension when KV cache fits within 1 GiB.
+pub fn effective_ctx(model: &Path, requested: Option<usize>) -> Result<Option<usize>> {
+    if let Some(n) = requested {
+        if !(1..=4096).contains(&n) {
+            bail!("--triad-ctx must be between 1 and 4096 tokens (got {n})");
+        }
+        return Ok(Some(n));
+    }
+    let Ok(mut file) = fs::File::open(model) else {
+        return Ok(None);
+    };
+    let mut buf = [0u8; HEADER_BYTES];
+    if file.read_exact(&mut buf).is_err() {
+        return Ok(None);
+    }
+    let Some(hdr) = PqttHeader::parse(&buf) else {
+        return Ok(None);
+    };
+    if hdr.flags == 2 && (hdr.ctx as usize) < DEFAULT_CHATML_CTX {
+        let kv_bytes = (hdr.layers as u64) * (DEFAULT_CHATML_CTX as u64) * (hdr.d as u64) * 8;
+        if kv_bytes <= 1024 << 20 {
+            return Ok(Some(DEFAULT_CHATML_CTX));
+        }
+    }
+    Ok(None)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -576,6 +660,227 @@ fn private_temp_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+// --- MEM|8 associative memory bridge -----------------------------------------------------
+
+/// Active memory store handed to `pqtrn-sleep --memory`. When built from a `.m8` bank, the
+/// temporary owner-only `PQWK01` file is removed automatically on drop.
+#[derive(Debug)]
+pub struct MemoryDeck {
+    path: PathBuf,
+    label: String,
+    anchors: Option<usize>,
+    temp_guard: Option<ContextFile>,
+}
+
+impl MemoryDeck {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn anchors(&self) -> Option<usize> {
+        self.anchors
+    }
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn sanitize_pqwk_field(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let c = if ch.is_control()
+            || matches!(
+                ch,
+                '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            ) {
+            ' '
+        } else {
+            ch
+        };
+        if c.is_whitespace() {
+            if !prev_space {
+                if out.len() + 1 > max_bytes {
+                    break;
+                }
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+        prev_space = false;
+    }
+    let cleaned = out.trim().replace("<|", "< |");
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned[..end].trim_end().to_string()
+    }
+}
+
+/// Encode `(title, body)` records into a verified `PQWK01` payload (zero floats, CRC32).
+fn encode_pqwk(records: &[(String, String)]) -> (Vec<u8>, usize) {
+    const MAGIC: &[u8; 8] = b"PQWK01\0\0";
+    const VERSION: u32 = 1;
+    const CAP: usize = 16 << 20;
+    let mut bytes = Vec::with_capacity(4096);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    let mut count = 0u32;
+    for (raw_title, raw_body) in records {
+        let title = sanitize_pqwk_field(raw_title, 256);
+        let body = sanitize_pqwk_field(raw_body, 480);
+        if title.is_empty() || body.len() < 60 {
+            continue;
+        }
+        if bytes.len() + title.len() + body.len() + 8 > CAP {
+            break;
+        }
+        for s in [&title, &body] {
+            bytes.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        count += 1;
+    }
+    bytes[12..16].copy_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&crc32_ieee(&bytes).to_le_bytes());
+    (bytes, count as usize)
+}
+
+fn write_private_pqwk(dir: &Path, bytes: &[u8]) -> Result<ContextFile> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let path = dir.join(format!("st-triad-mem-{}-{nanos}.pqwk", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("cannot create memory deck {}", path.display()))?;
+    let guard = ContextFile { path };
+    file.write_all(bytes)
+        .context("cannot write temporary memory deck")?;
+    Ok(guard)
+}
+
+/// Convert Smart Tree's own `.m8` memory bank into an owner-only `PQWK01` memory deck
+/// using the owning [`crate::memory_manager::MemoryManager`] reader.
+pub fn build_m8_memory_deck_in(bank_path: &Path, temp_dir: &Path) -> Result<Option<MemoryDeck>> {
+    let mgr = crate::memory_manager::MemoryManager::with_bank_path(bank_path.to_path_buf())
+        .with_context(|| format!("cannot read MEM|8 bank {}", bank_path.display()))?;
+    let mut records = Vec::new();
+    for mem in mgr.memories() {
+        let kw_joined = mem
+            .keywords
+            .iter()
+            .filter(|k| !is_sensitive_name(k))
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let date = mem.timestamp.format("%Y-%m-%d");
+        let title = if kw_joined.is_empty() {
+            format!("{} ({date})", mem.anchor_type)
+        } else {
+            format!("{} ({date}) — {kw_joined}", mem.anchor_type)
+        };
+        let body = if mem.context.len() < 60 {
+            format!("[{}] {} — {}", mem.anchor_type, kw_joined, mem.context)
+        } else {
+            mem.context.clone()
+        };
+        if is_sensitive_name(&mem.origin) {
+            continue;
+        }
+        records.push((title, body));
+    }
+    let (bytes, count) = encode_pqwk(&records);
+    if count == 0 {
+        return Ok(None);
+    }
+    let guard = write_private_pqwk(temp_dir, &bytes)?;
+    let path = guard.path().to_path_buf();
+    let label = bank_path.file_name().map_or_else(
+        || bank_path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    Ok(Some(MemoryDeck {
+        path,
+        label,
+        anchors: Some(count),
+        temp_guard: Some(guard),
+    }))
+}
+
+/// Resolve `--triad-memory` / `--triad-memory-file`: accepts either an existing `.pqwk`
+/// archive directly or a Smart Tree `.m8` bank bridged into a private temporary `PQWK01` deck.
+pub fn prepare_memory(
+    home: &Path,
+    override_path: Option<&Path>,
+    enabled: bool,
+    temp_dir: &Path,
+) -> Result<Option<MemoryDeck>> {
+    let target = if let Some(path) = override_path {
+        if !path.is_file() {
+            bail!(
+                "Memory store not found: {} is not a regular file (from --triad-memory-file)",
+                path.display()
+            );
+        }
+        path.to_path_buf()
+    } else if enabled {
+        let default_m8 = home.join(MEMORY_M8_REL);
+        if !default_m8.is_file() {
+            bail!(
+                "No MEM|8 bank found at {} for --triad-memory.\n  Anchor memories with `st --memory-anchor` or point at a `.m8` / `.pqwk` file with --triad-memory-file <PATH>.",
+                default_m8.display()
+            );
+        }
+        default_m8
+    } else {
+        return Ok(None);
+    };
+
+    if target.extension().and_then(OsStr::to_str) == Some("pqwk") {
+        let label = target.file_name().map_or_else(
+            || target.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        return Ok(Some(MemoryDeck {
+            path: target,
+            label,
+            anchors: None,
+            temp_guard: None,
+        }));
+    }
+    build_m8_memory_deck_in(&target, temp_dir)
+}
+
 // --- launch ------------------------------------------------------------------------------
 
 /// The arguments handed to `pqtrn-sleep`.
@@ -586,6 +891,20 @@ pub fn chat_args(
     context_file: Option<&Path>,
     wiki: Option<&Path>,
 ) -> Vec<OsString> {
+    let wikis: Vec<PathBuf> = wiki.into_iter().map(Path::to_path_buf).collect();
+    chat_args_full(model, speaker, once, context_file, &wikis, None, None)
+}
+
+/// Full argument builder supporting runtime `--ctx`, chained `--wiki` indexes, and `--memory`.
+pub fn chat_args_full(
+    model: &Path,
+    speaker: TriadSpeaker,
+    once: Option<&str>,
+    context_file: Option<&Path>,
+    wikis: &[PathBuf],
+    memory: Option<&Path>,
+    ctx: Option<usize>,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "chat-v2".into(),
         "--model".into(),
@@ -593,11 +912,17 @@ pub fn chat_args(
         "--speaker".into(),
         speaker.as_arg().into(),
     ];
+    if let Some(tokens) = ctx {
+        args.extend(["--ctx".into(), tokens.to_string().into()]);
+    }
     if let Some(file) = context_file {
         args.extend(["--context-file".into(), file.into()]);
     }
-    if let Some(index) = wiki {
+    for index in wikis {
         args.extend(["--wiki".into(), index.into()]);
+    }
+    if let Some(mem) = memory {
+        args.extend(["--memory".into(), mem.into()]);
     }
     if let Some(prompt) = once {
         args.extend(["--once".into(), prompt.into()]);
@@ -618,6 +943,20 @@ pub fn banner(
     speaker: TriadSpeaker,
     context_bytes: Option<usize>,
     wiki: Option<&Path>,
+    color: bool,
+) -> String {
+    let wikis: Vec<PathBuf> = wiki.into_iter().map(Path::to_path_buf).collect();
+    banner_full(model, speaker, context_bytes, &wikis, None, None, color)
+}
+
+/// Full session banner including optional runtime `ctx`, chained `wikis`, and `.m8` memory deck.
+pub fn banner_full(
+    model: &Path,
+    speaker: TriadSpeaker,
+    context_bytes: Option<usize>,
+    wikis: &[PathBuf],
+    memory: Option<&MemoryDeck>,
+    ctx: Option<usize>,
     color: bool,
 ) -> String {
     let paint = |code: &'static str| if color { code } else { "" };
@@ -641,7 +980,10 @@ pub fn banner(
     } else {
         "PQTRN Triad"
     };
-    let wiki_line = wiki.map(|index| {
+    let wiki_line = if wikis.is_empty() {
+        None
+    } else if wikis.len() == 1 {
+        let index = &wikis[0];
         let name: String = index.file_name().map_or_else(
             || index.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -649,20 +991,47 @@ pub fn banner(
         let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
         let kind = if name == WIKI_FILE_NAME {
             "offline Hutter wiki"
+        } else if name == SIMPLE_WIKI_FILE_NAME {
+            "offline Simple Wikipedia"
         } else if parse_versioned_wiki(&name, GEM_PREFIX).is_some() {
             "offline Gem reference index"
         } else {
             "offline wiki index"
         };
-        format!("{e}  wiki     {r}{name} ({kind})")
+        Some(format!("{e}  wiki     {r}{name} ({kind})"))
+    } else {
+        let names: Vec<String> = wikis
+            .iter()
+            .map(|index| {
+                let n = index.file_name().map_or_else(
+                    || index.display().to_string(),
+                    |s| s.to_string_lossy().into_owned(),
+                );
+                n.chars().filter(|ch| !ch.is_control()).collect()
+            })
+            .collect();
+        Some(format!(
+            "{e}  wiki     {r}{} (chained offline indexes)",
+            names.join(" → ")
+        ))
+    };
+    let memory_line = memory.map(|deck| {
+        let clean: String = deck.label().chars().filter(|ch| !ch.is_control()).collect();
+        match deck.anchors() {
+            Some(n) => format!("{e}  memory   {r}{clean} ({n} MEM|8 anchors, per-turn recall)"),
+            None => format!("{e}  memory   {r}{clean} (offline associative memory)"),
+        }
     });
+    let ctx_line = ctx.map(|tokens| format!("{e}  ctx      {r}{tokens} tokens (integer RoPE)"));
     let mut lines = vec![
         format!("{c}{b}  Smart Tree × {family}{r}{c}  ·  offline chat, zero floats{r}"),
         format!("{e}  model    {r}{model_name}"),
         format!("{e}  speaker  {r}{}", speaker.as_arg()),
         format!("{e}  context  {r}{context}"),
     ];
+    lines.extend(ctx_line);
     lines.extend(wiki_line);
+    lines.extend(memory_line);
     lines.push(format!(
         "{a}  Runs on this machine only. Ctrl-D or Ctrl-C ends the chat.{r}"
     ));
@@ -875,11 +1244,10 @@ fn home_dir() -> Result<PathBuf> {
 pub fn run(options: &TriadOptions) -> Result<i32> {
     let home = home_dir()?;
     let model = find_model(&home, options.model.as_deref())?;
-    let wiki = find_wiki(
-        &wiki_candidates(&home),
-        options.wiki_file.as_deref(),
-        options.wiki,
-    )?;
+    let wikis = find_wiki_chain(&home, options.wiki_file.as_deref(), options.wiki)?;
+    let ctx = effective_ctx(&model, options.ctx)?;
+    let temp_dir = private_temp_dir();
+    let memory = prepare_memory(&home, options.memory_file.as_deref(), options.memory, &temp_dir)?;
     let binary = find_binary(
         std::env::var_os(BIN_ENV).as_deref(),
         std::env::var_os("PATH").as_deref(),
@@ -889,14 +1257,12 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     let context = match &options.context_dir {
         Some(dir) => {
             let text = build_context(dir);
-            Some((
-                text.len(),
-                ContextFile::create_in(&private_temp_dir(), &text)?,
-            ))
+            Some((text.len(), ContextFile::create_in(&temp_dir, &text)?))
         }
         None => None,
     };
     let context_path = context.as_ref().map(|(_, file)| file.path());
+    let memory_path = memory.as_ref().map(MemoryDeck::path);
 
     if options.once.is_none() {
         let stderr = std::io::stderr();
@@ -904,12 +1270,20 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
         let bytes = context.as_ref().map(|(n, _)| *n);
         eprintln!(
             "{}",
-            banner(&model, options.speaker, bytes, wiki.as_deref(), color)
+            banner_full(
+                &model,
+                options.speaker,
+                bytes,
+                &wikis,
+                memory.as_ref(),
+                ctx,
+                color
+            )
         );
     }
 
     // Ctrl-C goes to the child as well as to us. Holding these handlers keeps `st`
-    // alive through it, so the context file is removed when the child has finished.
+    // alive through it, so temp files are removed when the child has finished.
     #[cfg(unix)]
     let _signals = tokio::runtime::Handle::try_current().ok().map(|_| {
         use tokio::signal::unix::{signal, SignalKind};
@@ -922,16 +1296,19 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     });
 
     let status = Command::new(&binary)
-        .args(chat_args(
+        .args(chat_args_full(
             &model,
             options.speaker,
             options.once.as_deref(),
             context_path,
-            wiki.as_deref(),
+            &wikis,
+            memory_path,
+            ctx,
         ))
         .status()
         .with_context(|| format!("could not start {}", binary.display()))?;
     drop(context);
+    drop(memory);
     Ok(status.code().unwrap_or(130))
 }
 
@@ -1964,5 +2341,141 @@ description = "nor this"
         for args in bad {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn wiki_chain_orders_gem_then_world_wiki_preferring_simplewiki() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let triad_dir = home.join(".cache/pqtrn-triad");
+        let gem = triad_dir.join("gem-v03.pqwk");
+        let enwik = triad_dir.join("enwik8.pqwk");
+        let simple = triad_dir.join("simplewiki.pqwk");
+
+        touch(&gem, false);
+        touch(&enwik, false);
+        assert_eq!(
+            find_wiki_chain(&home, None, true).unwrap(),
+            vec![gem.clone(), enwik]
+        );
+
+        // Once simplewiki.pqwk is present, it takes the world slot instead of enwik8.pqwk.
+        touch(&simple, false);
+        assert_eq!(
+            find_wiki_chain(&home, None, true).unwrap(),
+            vec![gem.clone(), simple.clone()]
+        );
+
+        // Explicit --triad-wiki-file always overrides with that single file.
+        let custom = root.path().join("custom.pqwk");
+        touch(&custom, false);
+        assert_eq!(
+            find_wiki_chain(&home, Some(&custom), true).unwrap(),
+            vec![custom]
+        );
+
+        let args = chat_args_full(
+            Path::new("/m/gem-v03-phoenix2-qat.pqtt"),
+            TriadSpeaker::Assistant,
+            Some("hello"),
+            None,
+            &[gem.clone(), simple.clone()],
+            Some(Path::new("/run/mem.pqwk")),
+            Some(2048),
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.windows(2).any(|w| w == ["--ctx", "2048"]));
+        assert!(text.windows(2).any(|w| w == ["--memory", "/run/mem.pqwk"]));
+        let wiki_flags = text.iter().filter(|s| *s == "--wiki").count();
+        assert_eq!(wiki_flags, 2);
+
+        let b = banner_full(
+            Path::new("/m/gem-v03-phoenix2-qat.pqtt"),
+            TriadSpeaker::Assistant,
+            None,
+            &[gem, simple],
+            None,
+            Some(2048),
+            false,
+        );
+        assert!(b.contains("ctx      2048 tokens (integer RoPE)"), "{b}");
+        assert!(
+            b.contains("wiki     gem-v03.pqwk → simplewiki.pqwk (chained offline indexes)"),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn m8_memory_bridge_writes_valid_crc_pqwk_and_cleans_up_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let bank = root.path().join("memories.m8");
+        let mut mgr = crate::memory_manager::MemoryManager::with_bank_path(bank.clone()).unwrap();
+        mgr.anchor(
+            "insight",
+            vec!["bmw".into(), "phoenix".into(), "audio".into()],
+            "Zero-float 24-bit phoenix-core masters including Borrowed Time sounded amazing on the 2025 BMW X5 M Bowers and Wilkins system.",
+            "session-test",
+        )
+        .unwrap();
+
+        let deck = prepare_memory(root.path(), Some(&bank), false, root.path())
+            .unwrap()
+            .expect("non-empty .m8 bank produces deck");
+        let deck_path = deck.path().to_path_buf();
+        assert_eq!(deck.anchors(), Some(1));
+        assert!(deck_path.is_file());
+        let raw = fs::read(&deck_path).unwrap();
+        assert_eq!(&raw[..8], b"PQWK01\0\0");
+        let end = raw.len() - 4;
+        let stored_crc = u32::from_le_bytes(raw[end..].try_into().unwrap());
+        assert_eq!(crc32_ieee(&raw[..end]), stored_crc);
+        assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 1);
+
+        let b = banner_full(
+            Path::new("/m/gem-v03-phoenix2-qat.pqtt"),
+            TriadSpeaker::Assistant,
+            None,
+            &[],
+            Some(&deck),
+            Some(2048),
+            false,
+        );
+        assert!(
+            b.contains("memory   memories.m8 (1 MEM|8 anchors, per-turn recall)"),
+            "{b}"
+        );
+
+        drop(deck);
+        assert!(!deck_path.exists(), "temp memory deck must vanish on drop");
+    }
+
+    #[test]
+    fn effective_ctx_auto_extends_chatml_1024_to_2048_and_validates_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let model = root.path().join("gem-v03-phoenix2-qat.pqtt");
+        let mut hdr = Vec::with_capacity(HEADER_BYTES);
+        hdr.extend_from_slice(HEADER_MAGIC);
+        for v in [2u32, 49152, 2048, 24, 32, 8192, 1024, 2, 130000, 2] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(&model, &hdr).unwrap();
+        assert_eq!(effective_ctx(&model, None).unwrap(), Some(2048));
+        assert_eq!(effective_ctx(&model, Some(1536)).unwrap(), Some(1536));
+        assert!(effective_ctx(&model, Some(0)).is_err());
+        assert!(effective_ctx(&model, Some(4097)).is_err());
+
+        let cli = Cli::try_parse_from([
+            "st",
+            "--triad-chat",
+            "--triad-wiki",
+            "--triad-memory",
+            "--triad-ctx",
+            "2048",
+        ])
+        .unwrap();
+        assert!(cli.triad_wiki && cli.triad_memory && cli.triad_ctx == Some(2048));
     }
 }

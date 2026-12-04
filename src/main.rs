@@ -83,6 +83,9 @@ async fn main() -> Result<()> {
                 .then(|| PathBuf::from(cli.path.as_deref().unwrap_or("."))),
             wiki: cli.triad_wiki,
             wiki_file: cli.triad_wiki_file.clone(),
+            memory: cli.triad_memory,
+            memory_file: cli.triad_memory_file.clone(),
+            ctx: cli.triad_ctx,
         };
         match st::triad_chat::run(&options) {
             Ok(code) => std::process::exit(code),

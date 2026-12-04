@@ -152,12 +152,12 @@ pub struct Cli {
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
-    /// Let the Triad or Gem model look things up in the offline reference index
-    /// (newest gem-vNN.pqwk or enwik8.pqwk in ~/.cache/pqtrn-triad, then /data/corpus)
+    /// Let the Triad or Gem model look things up in chained offline reference indexes
+    /// (newest gem-vNN.pqwk followed by simplewiki.pqwk or enwik8.pqwk)
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_wiki: bool,
 
-    /// Offline Wikipedia index (.pqwk) to use; turns retrieval on by itself
+    /// Offline reference index (.pqwk) to use; turns retrieval on by itself
     #[arg(
         long,
         value_name = "PATH",
@@ -165,6 +165,30 @@ pub struct Cli {
         help_heading = "Interactive Modes"
     )]
     pub triad_wiki_file: Option<std::path::PathBuf>,
+
+    /// Attach Smart Tree's MEM|8 wave memories (~/.st/memories.m8) as associative per-turn
+    /// recall without bloating the working KV context window
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_memory: bool,
+
+    /// Explicit memory store (.m8 bank or .pqwk memory index) for associative per-turn recall
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_memory_file: Option<std::path::PathBuf>,
+
+    /// Working KV context window in tokens (1..=4096; defaults to 2048 for ChatML Gem models
+    /// via runtime integer RoPE extension without retraining)
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_ctx: Option<usize>,
 
     /// Launch the PTY web dashboard (browser terminal + file browser).
     /// Separate port so it never collides with the HTTP daemon (28428).
