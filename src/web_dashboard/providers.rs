@@ -209,6 +209,11 @@ impl Default for ProvidersRegistryFile {
             ),
             ("grok", "https://api.x.ai/v1", "grok-2-latest"),
             (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                "openai/gpt-oss-120b",
+            ),
+            (
                 "github-copilot",
                 "https://api.githubcopilot.com",
                 "claude-sonnet-4",
@@ -647,6 +652,24 @@ const PROVIDER_CATALOG: &[ProviderCatalogMeta] = &[
         supports_base_url: true,
         oauth_help: "Paste your Z.AI / BigModel API key.",
         builtin_models: &["glm-4-plus", "glm-4-flash"],
+    },
+    ProviderCatalogMeta {
+        id: "groq",
+        name: "Groq",
+        badge: "API KEY",
+        icon: "⚡",
+        tagline: "LPU-accelerated gpt-oss, Llama & QwQ models at hyperspeed.",
+        category: "cloud",
+        priority: 20,
+        supports_oauth: false,
+        supports_api_key: true,
+        supports_base_url: true,
+        oauth_help: "Paste your Groq API key (gsk_...).",
+        builtin_models: &[
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+        ],
     },
 ];
 
@@ -1404,6 +1427,7 @@ pub async fn import_opencode_auth() -> Result<Json<ImportAuthResponse>, (StatusC
                         "google" | "gemini" => "google",
                         "github-copilot" | "copilot" => "github-copilot",
                         "xai" | "grok" => "grok",
+                        "groq" => "groq",
                         other => other,
                     };
                     let token_opt = val
@@ -2208,6 +2232,7 @@ mod tests {
             "devin",
             "meta",
             "zai",
+            "groq",
         ] {
             assert!(
                 !reg.is_provider_enabled_and_authenticated(cloud),
