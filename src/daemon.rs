@@ -924,6 +924,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     let base_app = Router::new()
         // Welcome page
         .route("/", get(welcome_page))
+        .route("/favicon.ico", get(daemon_favicon))
         // Health & Info
         .route("/health", get(health))
         .route("/info", get(info))
@@ -1093,8 +1094,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     println!("  - CLI Scan:     /cli/scan (thin-client endpoint!)");
     println!("  - CLI Stream:   /cli/stream (SSE streaming)");
     println!(
-        "  - MCP HTTP:     /mcp (Streamable HTTP) + /mcp/sse (SSE) — The Custodian watching! 🧹"
+        "  - MCP HTTP:     http://localhost:{}/mcp  (Streamable HTTP, spec 2026-07-28)",
+        config.port
     );
+    println!("  - MCP HTTPS:    https://127.0.0.1:28443/mcp  (same routes, native TLS)");
     println!(
         "  - Token:        {} (needed only for untrusted public WAN; `st token` prints it)",
         token_path().display()
@@ -2242,6 +2245,16 @@ async fn i1_installer_handler(
 
 // API Handlers
 
+async fn daemon_favicon() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/x-icon"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        crate::web_dashboard::FAVICON_ICO,
+    )
+}
+
 async fn welcome_page(
     headers: axum::http::HeaderMap,
     axum::extract::Query(params): axum::extract::Query<CheetQueryParams>,
@@ -2262,6 +2275,7 @@ async fn welcome_page(
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Smart Tree Daemon</title>
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -4618,11 +4632,13 @@ async fn service_debug_middleware(req: Request, next: Next) -> impl IntoResponse
     let duration_us = started.elapsed().as_micros() as u64;
     let is_err = status >= 400;
 
-    // Skip polling noise unless an error occurred
+    // Skip polling and browser chrome. A missing favicon used to light up the
+    // dashboard as "Latest Detected Issue" on every page load.
     let is_noisy_poll = path.starts_with("/api/debug")
         || path == "/ws"
         || path == "/health"
         || path == "/ping"
+        || path == "/favicon.ico"
         || path == "/ is-alive";
     // /mcp/* requests are already recorded with rich JSON-RPC payloads in mcp_http.rs unless transport failed
     let is_mcp_handled = path.starts_with("/mcp") && !is_err && path != "/mcp";

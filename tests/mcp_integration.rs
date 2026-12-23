@@ -40,7 +40,7 @@ async fn test_mcp_initialize_and_tool_registry() {
     let init_resp = evaluate_jsonrpc_payload(Arc::clone(&state), init_req, None)
         .await
         .expect("initialize must return a response");
-    assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
 
     // 2. Verify one-way notification returns None
     let notif_req = json!({

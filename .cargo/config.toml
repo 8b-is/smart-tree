@@ -9,4 +9,4 @@ AR = "aarch64-linux-gnu-ar"
 
 # You can also add other targets if needed
 [target.armv7-unknown-linux-gnueabihf]
-linker = "arm-linux-gnueabihf-gcc" 
+linker = "arm-linux-gnueabihf-gcc"

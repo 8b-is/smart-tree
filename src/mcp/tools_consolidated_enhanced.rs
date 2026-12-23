@@ -1175,6 +1175,8 @@ EXAMPLES:
 
     tools.extend(super::combinatorics_llm::get_combinatorics_llm_mcp_tools());
 
+    tools.push(super::ask_ai::tool_definition());
+
     tools
 }
 
@@ -1193,7 +1195,8 @@ pub fn get_welcome_message() -> Value {
             "symbol_vs_blind_grep": "Built-in CrabCC + AST symbol definitions (`sym`), call-graph references (`refs`), and file outlines (`outline`)",
             "memory_vs_stateless": "Persistent MEM8 wave memory (`~/.st/memories.m8`), loose ternary project remembering, `.m8` pyramids, and `~/.ssh/config` fleet host recall",
             "persona_m8_souls": "MEM8 `.m8` Life Souls (`persona {operation:'converse'|'import_archive'|'temporal_wave'|'inner_voice'|'tokenize_clitics'}`)",
-            "g8t_vs_unbenchmarked_rust": "Hardware-verified (`_rdtsc`/`cntvct_el0` exact rational `p/q` `cycles_per_op`) fastest Rust functions from g8t.is, plus `dealers_choice` ($10/mo + $5/mo add-on agents, annual 2 months free) and freestanding Capsela `asm_exec`"
+            "g8t_vs_unbenchmarked_rust": "Hardware-verified (`_rdtsc`/`cntvct_el0` exact rational `p/q` `cycles_per_op`) fastest Rust functions from g8t.is, plus `dealers_choice` ($10/mo + $5/mo add-on agents, annual 2 months free) and freestanding Capsela `asm_exec`",
+            "ask_ai_second_opinion": "Hand a self-contained prompt to another model (`ask_ai {action:'ask', prompt:'...'}`, then `action:'result'`). The other model sees only that prompt."
         },
         "quick_start": {
             "tip": "💡 Start every codebase task with this high-leverage sequence:",

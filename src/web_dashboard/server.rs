@@ -179,6 +179,7 @@ async fn dashboard_debug_middleware(req: Request<Body>, next: Next) -> Response 
     let is_err = status >= 400;
 
     let is_static_or_poll = path == "/"
+        || path == "/favicon.ico"
         || path.ends_with(".js")
         || path.ends_with(".css")
         || path.starts_with("/api/debug")
@@ -186,7 +187,8 @@ async fn dashboard_debug_middleware(req: Request<Body>, next: Next) -> Response 
         || path == "/api/prompt"
         || path.starts_with("/ws/");
 
-    if !is_static_or_poll || is_err {
+    // Favicon misses are browser chrome, not a service failure.
+    if path != "/favicon.ico" && (!is_static_or_poll || is_err) {
         let method_label = format!("{} {}", method, path);
         let req_preview = if query.is_empty() {
             method_label.clone()
@@ -242,6 +244,7 @@ pub(crate) fn build_dashboard_router(state: SharedState, allowed: AllowedNetwork
         .route("/xterm.css", get(serve_xterm_css))
         .route("/xterm-addon-fit.min.js", get(serve_xterm_fit_js))
         .route("/marked.min.js", get(serve_marked_js))
+        .route("/favicon.ico", get(serve_favicon))
         // API endpoints
         .route("/api/health", get(api::health))
         .route("/api/files", get(api::list_files))
@@ -459,6 +462,16 @@ async fn serve_marked_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/javascript")],
         assets::MARKED_JS,
+    )
+}
+
+async fn serve_favicon() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/x-icon"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        assets::FAVICON_ICO,
     )
 }
 
@@ -753,5 +766,49 @@ mod security_tests {
         drop(client);
         server.abort();
         let _ = server.await;
+    }
+}
+
+#[cfg(test)]
+mod favicon_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn favicon_is_the_embedded_ico() {
+        let state = Arc::new(tokio::sync::RwLock::new(DashboardState::new(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            InMemoryLogStore::new(),
+        )));
+        let app = build_dashboard_router(state, AllowedNetworks::new(vec![]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/favicon.ico"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/x-icon")
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), crate::web_dashboard::FAVICON_ICO);
+        assert_eq!(bytes.len(), 1150);
+        assert_eq!(&bytes[..4], &[0x00, 0x00, 0x01, 0x00]);
+
+        server.abort();
     }
 }

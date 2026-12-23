@@ -5,6 +5,18 @@ All notable changes to Smart Tree will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [24.4.4] - 2026-12-23
+
+### Added
+
+- **Second opinion (`ask_ai` / `st --ask-ai`)**: One self-contained prompt goes to an OpenAI-compatible upstream (`ST_ASK_AI_URL`, `ST_ASK_AI_MODEL`, optional `ST_ASK_AI_KEY`). The MCP tool returns a job id and polls it. The interactive setup wizard saves the same settings and calls the same client.
+- **MCP HTTP**: Protocol-version negotiation, empty notification bodies, and a loopback favicon check for the embedded icon.
+- **MCP 2026-07-28**: `server/discover` advertises supported versions, capabilities, `ttlMs`, and `cacheScope`. Requests carrying that version in `_meta` get `resultType: complete`. `initialize` still answers 2025-11-25 and earlier.
+
+### Changed
+
+- Kept `burn-import`, `burn-ndarray`, `tokenizers`, and `mail-parser` on the `burn` and `google` features.
+
 ## [10.10.0] - 2026-11-03
 
 ### 📐 256-Bit Ramsey/Erdős–Hajnal Bitboards, Flyxion Salience Ontology ($d_T \neq d_R$), Karp-21 FPT & Quantum Many-Body Kohn–Sham Wave Engine

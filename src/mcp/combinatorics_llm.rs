@@ -4613,32 +4613,74 @@ pub async fn evaluate_jsonrpc_payload(
     }
 
     match method.as_str() {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "mcp-combinatorics-llm",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" | "server/discover" => {
+            let version = match crate::mcp::classify_protocol_version(
+                crate::mcp::declared_protocol_version(Some(&params)),
+            ) {
+                crate::mcp::ProtocolChoice::Supported(version) => version,
+                crate::mcp::ProtocolChoice::Absent => {
+                    crate::mcp::MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
                 }
-            }
-        })),
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": get_combinatorics_llm_mcp_tools()
-            }
-        })),
+                crate::mcp::ProtocolChoice::Unsupported(requested) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE,
+                            "message": "Unsupported protocol version",
+                            "data": {
+                                "supported": crate::mcp::MCP_SUPPORTED_PROTOCOL_VERSIONS,
+                                "requested": requested
+                            }
+                        }
+                    }));
+                }
+            };
+            let modern = version == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION;
+            let mut result = if method == "server/discover" {
+                crate::mcp::discover_result()
+            } else {
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "mcp-combinatorics-llm",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                })
+            };
+            result = crate::mcp::stamp_modern_result(result, modern);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        }
+        "ping" => {
+            let result = crate::mcp::stamp_modern_result(
+                json!({}),
+                crate::mcp::requested_protocol_version(Some(&params))
+                    == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION,
+            );
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        }
+        "tools/list" => {
+            let result = crate::mcp::stamp_modern_result(
+                json!({"tools": get_combinatorics_llm_mcp_tools()}),
+                crate::mcp::is_modern_protocol(Some(&params)),
+            );
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")
@@ -4674,6 +4716,10 @@ pub async fn evaluate_jsonrpc_payload(
                 })
             });
 
+            let tool_res = crate::mcp::stamp_modern_result(
+                tool_res,
+                crate::mcp::is_modern_protocol(Some(&params)),
+            );
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,

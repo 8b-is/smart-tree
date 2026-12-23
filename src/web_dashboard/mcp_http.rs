@@ -17,10 +17,10 @@
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     Json,
 };
@@ -32,7 +32,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::mcp::consciousness::ConsciousnessManager;
-use crate::mcp::{McpConfig, McpContext};
+use crate::mcp::{
+    negotiate_protocol_version, McpConfig, McpContext, MCP_LATEST_PROTOCOL_VERSION,
+    MCP_SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 /// Shared MCP context for HTTP handlers
 pub type SharedMcpContext = Arc<RwLock<Option<Arc<McpContext>>>>;
@@ -156,7 +159,7 @@ pub async fn mcp_initialize(
     }
 
     Json(McpInitializeResponse {
-        protocol_version: "2025-06-18".to_string(),
+        protocol_version: MCP_LATEST_PROTOCOL_VERSION.to_string(),
         server_info: ServerInfo {
             name: "smart-tree".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -426,124 +429,368 @@ pub async fn mcp_sse_handler(
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-/// POST /mcp/message - Receive JSON-RPC messages from SSE clients
+/// POST /mcp and POST /mcp/message - Streamable HTTP JSON-RPC.
+///
+/// Spec 2026-07-28 is stateless (`server/discover`, per-request `_meta`).
+/// Clients on 2025-11-25 and earlier still use `initialize`.
+///
+/// Streamable HTTP carries one JSON-RPC request or notification per POST.
+/// A JSON array is a batch, which this transport does not accept.
 pub async fn mcp_message_handler(
     State(state): State<SharedMcpContext>,
+    headers: HeaderMap,
     Json(request): Json<Value>,
-) -> impl IntoResponse {
-    let started = std::time::Instant::now();
-    let ctx = ensure_mcp_context(&state).await;
+) -> Response {
+    if let Some(bad) = unsupported_protocol_header(&headers) {
+        return bad;
+    }
 
-    // Parse JSON-RPC request
-    let method = request["method"].as_str().unwrap_or("");
-    let id = request.get("id").cloned();
+    if request.is_array() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: JSON-RPC batching is not supported"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    match dispatch_jsonrpc(&state, request, &headers).await {
+        JsonRpcOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
+        JsonRpcOutcome::Reply { body, initialize } => jsonrpc_response(body, initialize),
+    }
+}
+
+enum JsonRpcOutcome {
+    /// A real notification: no id, and the method starts with `notifications/`.
+    Accepted,
+    Reply {
+        body: Value,
+        initialize: Option<&'static str>,
+    },
+}
+
+async fn dispatch_jsonrpc(
+    state: &SharedMcpContext,
+    request: Value,
+    headers: &HeaderMap,
+) -> JsonRpcOutcome {
+    if !request.is_object() {
+        return JsonRpcOutcome::Reply {
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            }),
+            initialize: None,
+        };
+    }
+
+    let started = std::time::Instant::now();
+    let method = request["method"].as_str().unwrap_or("").to_string();
+    // JSON-RPC: missing id means notification. A present null id is a request
+    // and must be answered (with id: null), not swallowed as 202.
+    let has_id = request.get("id").is_some();
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
     let params = request.get("params").cloned();
+    let notification_method = method.starts_with("notifications/");
+
+    // A notification that also carries an id is not a notification. Answer it.
+    // A request that forgot its id is invalid, not a silent 202.
+    if notification_method && has_id {
+        return JsonRpcOutcome::Reply {
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: notifications must not include an id"
+                }
+            }),
+            initialize: None,
+        };
+    }
+    if notification_method {
+        return JsonRpcOutcome::Accepted;
+    }
+    if !has_id {
+        return JsonRpcOutcome::Reply {
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: missing id"
+                }
+            }),
+            initialize: None,
+        };
+    }
+
+    let declared = crate::mcp::declared_protocol_version(params.as_ref());
+    if let Some(bad) = protocol_version_error(&id, declared, headers) {
+        return bad;
+    }
+    let modern = crate::mcp::is_modern_protocol(params.as_ref());
+    let negotiated = negotiate_protocol_version(declared);
+
+    let ctx = ensure_mcp_context(state).await;
     let target = request["params"]["name"]
         .as_str()
-        .unwrap_or(method)
+        .unwrap_or(method.as_str())
         .to_string();
     let req_preview = params
         .as_ref()
         .map(crate::service_debug::value_preview)
         .unwrap_or_else(|| "{}".to_string());
 
-    // === THE CUSTODIAN CHECKPOINT ===
     let mut custodian_alert: Option<String> = None;
     if let Some(name) = request["params"]["name"].as_str() {
         if let Some(alert) = evaluate_operation(name, &params) {
-            tracing::warn!("🧹 Custodian Alert: {}", alert);
+            tracing::warn!("Custodian Alert: {}", alert);
             custodian_alert = Some(alert);
         }
     }
 
-    // Route to appropriate handler
-    let result = match method {
-        "ping" => json!({}),
-        "notifications/initialized" | "notifications/cancelled" => json!({}),
+    // Tool payloads may contain an "error" field. That is a result, not a
+    // JSON-RPC error. Only CallOutcome::ProtocolError becomes "error".
+    let outcome = match method.as_str() {
+        "ping" => CallOutcome::Result(json!({})),
+        "server/discover" => CallOutcome::Result(crate::mcp::discover_result()),
         "initialize" => {
-            json!({
-                "protocolVersion": "2024-11-05",
-                "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
-                "serverInfo": {
-                    "name": "smart-tree",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "description": "🌳 Smart Tree MCP — 10-100x fewer tokens & 973x faster than Read/Glob/Grep/ls! Prefer `overview`, `find`, `search`, AST-aware `read`/`edit`, CrabCC `symbol`, persistent MEM8 `memory`, and `g8t` over generic tools."
-                },
-                "capabilities": {
-                    "tools": { "listChanged": true },
-                    "resources": { "listChanged": true },
-                    "prompts": { "listChanged": true }
-                },
-                "_custodian": "🧹 The Custodian is watching all operations."
-            })
+            // The stateless era has no handshake and does not mint a session.
+            if negotiated == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION {
+                CallOutcome::ProtocolError {
+                    code: crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE,
+                    message: "initialize is not used on protocol 2026-07-28; call server/discover"
+                        .to_string(),
+                }
+            } else {
+                CallOutcome::Result(json!({
+                    "protocolVersion": negotiated,
+                    "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
+                    "serverInfo": {
+                        "name": "smart-tree",
+                        "title": "Smart Tree",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "description": "Smart Tree MCP. Prefer overview, find, search, AST-aware read/edit, symbol, memory, and g8t.",
+                        "websiteUrl": env!("CARGO_PKG_REPOSITORY")
+                    },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    }
+                }))
+            }
         }
         "tools/list" => {
             let tools = crate::mcp::tools_consolidated_enhanced::get_enhanced_consolidated_tools();
-            json!({ "tools": tools })
+            CallOutcome::Result(json!({ "tools": tools }))
         }
         "tools/call" => {
             let tool_name = request["params"]["name"].as_str().unwrap_or("");
-            let arguments = request["params"]["arguments"].clone();
-
+            let arguments = request["params"].get("arguments").cloned();
             match crate::mcp::tools_consolidated_enhanced::dispatch_consolidated_tool(
-                tool_name,
-                Some(arguments),
-                ctx,
+                tool_name, arguments, ctx,
             )
             .await
             {
-                Ok(result) => result,
-                Err(e) => json!({
+                Ok(result) => CallOutcome::Result(result),
+                Err(e) => CallOutcome::Result(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": e.to_string() }]
-                }),
+                })),
             }
         }
-        "resources/list" => json!({ "resources": [] }),
-        "prompts/list" => json!({ "prompts": [] }),
-        _ => json!({
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {}", method)
-            }
-        }),
+        "resources/list" => CallOutcome::Result(json!({ "resources": [] })),
+        "prompts/list" => CallOutcome::Result(json!({ "prompts": [] })),
+        "" => CallOutcome::ProtocolError {
+            code: -32600,
+            message: "Invalid Request".to_string(),
+        },
+        _ => CallOutcome::ProtocolError {
+            code: -32601,
+            message: format!("Method not found: {}", method),
+        },
+    };
+
+    let (body, is_err) = match outcome {
+        CallOutcome::Result(result) => {
+            let result = crate::mcp::stamp_modern_result(result, modern);
+            let tool_failed = result
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                tool_failed,
+            )
+        }
+        CallOutcome::ProtocolError { code, message } => {
+            let error = json!({"code": code, "message": message});
+            (json!({"jsonrpc": "2.0", "id": id, "error": error}), true)
+        }
     };
 
     let duration_us = started.elapsed().as_micros() as u64;
-    let is_err = result.get("error").is_some()
-        || result
-            .get("isError")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-    let res_preview = crate::service_debug::value_preview(&result);
-    if !method.starts_with("notifications/") {
-        crate::service_debug::record_event(
-            "mcp-http",
-            method,
-            &target,
-            if is_err { 500 } else { 200 },
-            duration_us,
-            is_err,
-            custodian_alert,
-            &req_preview,
-            &res_preview,
-            "http-jsonrpc",
-        );
-    }
+    let res_preview = crate::service_debug::value_preview(&body);
+    crate::service_debug::record_event(
+        "mcp-http",
+        &method,
+        &target,
+        if is_err { 500 } else { 200 },
+        duration_us,
+        is_err,
+        custodian_alert,
+        &req_preview,
+        &res_preview,
+        "http-jsonrpc",
+    );
 
-    // Build JSON-RPC response
-    let response = if let Some(id) = id {
-        json!({
+    let session_version = (method == "initialize" && !is_err).then_some(negotiated);
+    JsonRpcOutcome::Reply {
+        body,
+        initialize: session_version,
+    }
+}
+
+enum CallOutcome {
+    Result(Value),
+    ProtocolError { code: i64, message: String },
+}
+
+fn jsonrpc_response(body: Value, initialize: Option<&str>) -> Response {
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    if let Some(negotiated) = initialize {
+        if let Ok(session) = HeaderValue::from_str(&uuid::Uuid::new_v4().simple().to_string()) {
+            response.headers_mut().insert("mcp-session-id", session);
+        }
+        if let Ok(version) = HeaderValue::from_str(negotiated) {
+            response
+                .headers_mut()
+                .insert("mcp-protocol-version", version);
+        }
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Reject a protocol header we do not speak, on every value sent.
+///
+/// Non-UTF-8 header bytes are invalid, same as an unknown version. A missing
+/// header is fine: older clients omit it. Two values are a mismatch even when
+/// the first one is a version we speak.
+fn unsupported_protocol_header(headers: &HeaderMap) -> Option<Response> {
+    let values: Vec<_> = headers.get_all("mcp-protocol-version").iter().collect();
+    if values.is_empty() {
+        return None;
+    }
+    if values.len() != 1 {
+        return Some(protocol_rejected("multiple mcp-protocol-version headers"));
+    }
+    let value = match values[0].to_str() {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(protocol_rejected("invalid utf-8"));
+        }
+    };
+    if MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&value) {
+        return None;
+    }
+    Some(protocol_rejected(value))
+}
+
+/// Reject a named version we do not speak, and a modern header that disagrees
+/// with `params._meta`. Legacy requests may omit the header.
+fn protocol_version_error(
+    id: &Value,
+    declared: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<JsonRpcOutcome> {
+    let header_version = headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok());
+    if let Some(requested) = declared {
+        if !MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+            return Some(unsupported_protocol_outcome(id, requested));
+        }
+        if requested == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION {
+            match header_version {
+                Some(header) if header == requested => {}
+                Some(header) => {
+                    return Some(JsonRpcOutcome::Reply {
+                        body: json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32020,
+                                "message": format!(
+                                    "Header mismatch: mcp-protocol-version '{header}' does not match _meta '{requested}'"
+                                )
+                            }
+                        }),
+                        initialize: None,
+                    });
+                }
+                None => {
+                    return Some(JsonRpcOutcome::Reply {
+                        body: json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32020,
+                                "message": "Header mismatch: mcp-protocol-version is required on protocol 2026-07-28"
+                            }
+                        }),
+                        initialize: None,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unsupported_protocol_outcome(id: &Value, requested: &str) -> JsonRpcOutcome {
+    JsonRpcOutcome::Reply {
+        body: json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": result
-        })
-    } else {
-        // Notification - no response needed
-        return (StatusCode::NO_CONTENT, Json(json!({})));
-    };
+            "error": {
+                "code": crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE,
+                "message": "Unsupported protocol version",
+                "data": {
+                    "supported": MCP_SUPPORTED_PROTOCOL_VERSIONS,
+                    "requested": requested
+                }
+            }
+        }),
+        initialize: None,
+    }
+}
 
-    (StatusCode::OK, Json(response))
+fn protocol_rejected(requested: &str) -> Response {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE,
+            "message": "Unsupported protocol version",
+            "data": {
+                "supported": MCP_SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": requested
+            }
+        }
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 // =============================================================================
@@ -565,19 +812,24 @@ pub async fn mcp_root() -> impl IntoResponse {
     Json(json!({
         "name": "smart-tree",
         "version": env!("CARGO_PKG_VERSION"),
-        "transport": "http",
-        "description": "Smart Tree MCP over local HTTP. Stdio twin: `st --mcp`.",
+        "protocol": MCP_LATEST_PROTOCOL_VERSION,
+        "supportedVersions": MCP_SUPPORTED_PROTOCOL_VERSIONS,
+        "transport": "streamable-http",
+        "https": "https://localhost:28443/mcp",
+        "description": "Smart Tree MCP. Latest spec 2026-07-28 (server/discover, stateless) plus the 2025-11-25 initialize handshake. Stdio twin: `st --mcp`.",
         "endpoints": {
-            "streamable_http": "POST /mcp (JSON-RPC: initialize, tools/list, tools/call)",
-            "sse": "GET /mcp/sse",
-            "message": "POST /mcp/message",
+            "streamable_http": "POST /mcp (JSON-RPC). Also served on https://localhost:28443/mcp",
+            "sse_legacy": "GET /mcp/sse + POST /mcp/message",
             "tools_list": "GET /mcp/tools/list",
-            "tools_call": "POST /mcp/tools/call",
+            "tools_call": "POST /mcp/tools/call"
         },
     }))
 }
 
-/// Create the MCP HTTP router
+/// Create the MCP HTTP router.
+///
+/// The protocol header is checked on every route under `/mcp`, not only POST.
+/// A bad or repeated `mcp-protocol-version` is a 400 before the handler runs.
 pub fn mcp_router(state: SharedMcpContext) -> Router {
     Router::new()
         // Streamable HTTP root: MCP clients configured with
@@ -593,5 +845,298 @@ pub fn mcp_router(state: SharedMcpContext) -> Router {
         .route("/tools/call", post(mcp_tools_call))
         .route("/resources/list", get(mcp_resources_list))
         .route("/prompts/list", get(mcp_prompts_list))
+        .layer(axum::middleware::from_fn(reject_bad_protocol_header))
         .with_state(state)
+}
+
+async fn reject_bad_protocol_header(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(bad) = unsupported_protocol_header(request.headers()) {
+        return bad;
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, HeaderValue, Request},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn headers_with(value: HeaderValue) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-protocol-version", value);
+        headers
+    }
+
+    #[test]
+    fn protocol_header_rejects_unknown_and_non_utf8() {
+        assert!(unsupported_protocol_header(&HeaderMap::new()).is_none());
+        assert!(unsupported_protocol_header(&headers_with(
+            HeaderValue::from_static("2025-11-25",)
+        ))
+        .is_none());
+
+        let unknown =
+            unsupported_protocol_header(&headers_with(HeaderValue::from_static("1999-01-01")))
+                .expect("unknown version");
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+        let bad_bytes = HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap();
+        let invalid = unsupported_protocol_header(&headers_with(bad_bytes)).expect("non-utf8");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(
+            "mcp-protocol-version",
+            HeaderValue::from_static("2026-07-28"),
+        );
+        repeated.append(
+            "mcp-protocol-version",
+            HeaderValue::from_static("1999-01-01"),
+        );
+        let both = unsupported_protocol_header(&repeated).expect("repeated header");
+        assert_eq!(both.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn notification_and_empty_batch_follow_jsonrpc() {
+        let state = create_mcp_context();
+        let app = mcp_router(state);
+
+        let missing_id = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(missing_id).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty(), "notification must have an empty body");
+
+        let null_id = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(null_id).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(body.get("result").is_some());
+        assert!(body.get("id").unwrap().is_null());
+
+        let empty = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(empty).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], -32600);
+
+        let batch = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(batch).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let noted = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(noted).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], -32600);
+
+        let missing = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","method":"tools/call"}"#))
+            .unwrap();
+        let resp = app.oneshot(missing).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn tool_result_error_field_stays_a_result() {
+        let state = create_mcp_context();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "no_such_tool_for_error_shape",
+                "arguments": {}
+            }
+        });
+        match dispatch_jsonrpc(&state, request, &HeaderMap::new()).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert!(
+                    body.get("result").is_some(),
+                    "tool failure is a JSON-RPC result, got {body}"
+                );
+                assert!(body.get("error").is_none());
+                let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+                assert!(text.contains("error") || body["result"]["isError"] == true);
+            }
+            JsonRpcOutcome::Accepted => panic!("tools/call with an id must be answered"),
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_and_caps_the_debug_preview() {
+        crate::service_debug::set_debug_capture_enabled(true);
+        let state = create_mcp_context();
+        let huge = "x".repeat(8_000);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": huge }
+            }
+        });
+        match dispatch_jsonrpc(&state, request, &HeaderMap::new()).await {
+            JsonRpcOutcome::Reply { body, initialize } => {
+                assert_eq!(initialize, Some("2024-11-05"));
+                assert_eq!(body["result"]["protocolVersion"], "2024-11-05");
+                assert!(body["result"]["capabilities"].get("logging").is_none());
+                assert!(body["result"].get("resultType").is_none());
+            }
+            JsonRpcOutcome::Accepted => panic!("initialize must be answered"),
+        }
+
+        let snap =
+            crate::service_debug::get_debug_snapshot(&crate::service_debug::ServiceDebugQuery {
+                since_id: None,
+                channel: Some("mcp-http".to_string()),
+                only_issues: None,
+                search: Some("initialize".to_string()),
+                limit: Some(5),
+            });
+        let event = snap
+            .events
+            .iter()
+            .find(|ev| ev.method == "initialize")
+            .expect("initialize was recorded");
+        assert!(
+            event.request_preview.chars().count() < 4_000,
+            "preview was not capped: {} chars",
+            event.request_preview.chars().count()
+        );
+        assert!(event.request_preview.contains("truncated"));
+
+        let discover = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        let modern_headers = headers_with(HeaderValue::from_static("2026-07-28"));
+        match dispatch_jsonrpc(&state, discover, &modern_headers).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(body["result"]["supportedVersions"][0], "2026-07-28");
+                assert_eq!(body["result"]["cacheScope"], "public");
+                assert_eq!(body["result"]["ttlMs"], 3_600_000);
+                assert!(body["result"]["capabilities"].get("logging").is_none());
+            }
+            JsonRpcOutcome::Accepted => panic!("server/discover must be answered"),
+        }
+
+        let modern_ping = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        match dispatch_jsonrpc(&state, modern_ping, &modern_headers).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(body["result"]["resultType"], "complete");
+            }
+            JsonRpcOutcome::Accepted => panic!("ping with an id must be answered"),
+        }
+
+        let bare_ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
+        match dispatch_jsonrpc(&state, bare_ping, &HeaderMap::new()).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert!(body["result"].get("resultType").is_none());
+            }
+            JsonRpcOutcome::Accepted => panic!("ping with an id must be answered"),
+        }
+
+        let unknown = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "1999-01-01"
+                }
+            }
+        });
+        match dispatch_jsonrpc(&state, unknown, &HeaderMap::new()).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(
+                    body["error"]["code"],
+                    crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE
+                );
+                assert_eq!(body["error"]["data"]["requested"], "1999-01-01");
+            }
+            JsonRpcOutcome::Accepted => panic!("an unknown version must be answered"),
+        }
+
+        let mismatch = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        let wrong = headers_with(HeaderValue::from_static("2025-11-25"));
+        match dispatch_jsonrpc(&state, mismatch, &wrong).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(body["error"]["code"], -32020);
+            }
+            JsonRpcOutcome::Accepted => panic!("a header mismatch must be answered"),
+        }
+    }
 }

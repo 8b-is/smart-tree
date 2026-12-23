@@ -213,6 +213,18 @@ pub struct Cli {
     #[arg(long, exclusive = true, help_heading = "MCP Server")]
     pub mcp_uninstall: bool,
 
+    /// Ask another model one self-contained question and print the answer.
+    /// The other model sees only this prompt. Used by scripts/interactive_setup.sh.
+    /// Upstream: ST_ASK_AI_URL (default http://127.0.0.1:11434/v1), ST_ASK_AI_MODEL,
+    /// optional ST_ASK_AI_KEY.
+    #[arg(
+        long,
+        value_name = "PROMPT",
+        exclusive = true,
+        help_heading = "MCP Server"
+    )]
+    pub ask_ai: Option<String>,
+
     /// Check MCP installation status across AI agents
     #[arg(long, exclusive = true, help_heading = "MCP Server")]
     pub mcp_status: bool,

@@ -617,6 +617,8 @@ pub struct Scanner {
     gitignore: Option<GlobSet>,
     /// Compiled `GlobSet` from our `DEFAULT_IGNORE_PATTERNS`.
     default_ignores: Option<GlobSet>,
+    /// Fast name-only ignore set (node_modules, target, ...) checked before GlobSet.
+    ignore_names: HashSet<String>,
     /// A set of absolute system paths to ignore (e.g., /proc, /sys).
     system_paths: HashSet<PathBuf>,
     /// A set of specific absolute file paths to ignore (e.g., /proc/kcore).
@@ -928,6 +930,22 @@ impl Scanner {
             HashSet::new()
         };
 
+        let ignore_names: HashSet<String> = if config.use_default_ignores {
+            DEFAULT_IGNORE_PATTERNS
+                .iter()
+                .filter(|pattern| {
+                    let bytes = pattern.as_bytes();
+                    !bytes.is_empty()
+                        && bytes.iter().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'$')
+                        })
+                })
+                .map(|pattern| (*pattern).to_string())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         // Determine appropriate safety limits based on the path
         let safety_limits =
             if canonical_root.as_os_str() == std::env::var("HOME").unwrap_or_default().as_str() {
@@ -966,6 +984,7 @@ impl Scanner {
             config,
             gitignore,
             default_ignores,
+            ignore_names,
             system_paths,
             ignore_files,
             root: canonical_root, // Store a copy of the root path.
@@ -1102,14 +1121,11 @@ impl Scanner {
                                 }
 
                                 // Send the (ignored) node through the channel.
-                                if sender.send(node.clone()).is_err() {
-                                    break; // Receiver has disconnected, stop scanning.
-                                }
-
-                                // Update stats for ignored items if they aren't permission-denied.
-                                // This ensures `show_ignored` gives a full picture.
                                 if !node.permission_denied {
                                     stats.update_file(&node);
+                                }
+                                if sender.send(node).is_err() {
+                                    break;
                                 }
                             }
                             // If this ignored item is a directory, tell WalkDir not to descend into it.
@@ -1156,13 +1172,11 @@ impl Scanner {
                                 }
 
                                 // Send the processed node through the channel.
-                                if sender.send(node.clone()).is_err() {
-                                    break; // Receiver disconnected.
-                                }
-
-                                // Update statistics for included, non-permission-denied items.
                                 if !node.permission_denied {
                                     stats.update_file(&node);
+                                }
+                                if sender.send(node).is_err() {
+                                    break;
                                 }
                             }
                         } else {
@@ -1195,11 +1209,10 @@ impl Scanner {
                                 break;
                             }
 
-                            if sender.send(node.clone()).is_err() {
-                                break; // Receiver disconnected.
-                            }
-                            // Still update stats (e.g., directory count) for permission-denied entries if shown.
                             stats.update_file(&node);
+                            if sender.send(node).is_err() {
+                                break;
+                            }
                         }
 
                         // Tell WalkDir not to try to descend into this unreadable directory.
@@ -1470,7 +1483,7 @@ impl Scanner {
     ///    match, making sure to keep their parent directories so the tree still makes sense.
     ///    It's thorough and great for when you need the whole picture before making decisions.
     pub fn scan(&self) -> Result<(Vec<FileNode>, TreeStats)> {
-        let mut all_nodes_collected = Vec::new(); // Stores all nodes initially encountered.
+        let mut all_nodes_collected = Vec::with_capacity(256); // Stores all nodes initially encountered.
         let mut truncation_reason = None;
 
         // Initialize safety tracker
@@ -1734,10 +1747,14 @@ impl Scanner {
         let mut final_stats = TreeStats::default();
         let mut direct_matches = vec![false; all_nodes_collected.len()];
         let mut any_direct_match = false;
-        let mut required_ancestor_dirs = HashSet::new();
-        // Wild Linker buffer-reuse trick: reuse a single `Vec<&Path>` allocation across
-        // all loop iterations despite each `node` having a scoped borrow lifetime.
-        let mut ancestor_store: Vec<&'static Path> = Vec::with_capacity(16);
+        let mut required_ancestor_dirs: HashSet<usize> = HashSet::new();
+        let path_index: HashMap<&Path, usize> = all_nodes_collected
+            .iter()
+            .enumerate()
+            .map(|(idx, node)| (node.path.as_path(), idx))
+            .collect();
+        // Reuse one ancestor-index buffer across every matched node.
+        let mut ancestor_buf: Vec<usize> = Vec::with_capacity(16);
 
         // --- Pass 1: Identify matching files and directories that directly match --find ---
         for (idx, node) in all_nodes_collected.iter().enumerate() {
@@ -1765,19 +1782,24 @@ impl Scanner {
                 direct_matches[idx] = true;
                 any_direct_match = true;
 
-                let mut ancestors: Vec<&Path> = crate::wild_perf::reuse_vec(ancestor_store);
+                ancestor_buf.clear();
                 let mut current = node.path.parent();
                 while let Some(parent_path) = current {
-                    if parent_path == self.root || required_ancestor_dirs.contains(parent_path) {
+                    if parent_path == self.root {
                         break;
                     }
-                    ancestors.push(parent_path);
+                    let Some(&parent_idx) = path_index.get(parent_path) else {
+                        break;
+                    };
+                    if required_ancestor_dirs.contains(&parent_idx) {
+                        break;
+                    }
+                    ancestor_buf.push(parent_idx);
                     current = parent_path.parent();
                 }
-                for &anc in &ancestors {
-                    required_ancestor_dirs.insert(anc.to_path_buf());
+                for anc in ancestor_buf.iter().copied() {
+                    required_ancestor_dirs.insert(anc);
                 }
-                ancestor_store = crate::wild_perf::reuse_vec(ancestors);
             }
         }
 
@@ -1791,9 +1813,9 @@ impl Scanner {
             } else if any_direct_match && node.path == self.root {
                 true
             } else if node.permission_denied {
-                required_ancestor_dirs.contains(&node.path)
+                required_ancestor_dirs.contains(&idx)
             } else if node.is_dir {
-                required_ancestor_dirs.contains(&node.path)
+                required_ancestor_dirs.contains(&idx)
             } else {
                 false
             };
@@ -1809,9 +1831,8 @@ impl Scanner {
         final_node_list.sort_by(|a, b| a.path.cmp(&b.path));
         final_node_list.dedup_by(|a, b| a.path == b.path);
 
-        // Offload deallocation of rejected FileNodes and ancestor buffers to background Rayon thread.
+        // Offload deallocation of rejected FileNodes to a background Rayon thread.
         crate::wild_perf::drop_in_background(rejected_nodes, 256);
-        crate::wild_perf::drop_ref_vec_in_background(ancestor_store, 64);
 
         // --- Pass 3: Calculate stats on the final_node_list ---
         for node in &final_node_list {
@@ -1899,7 +1920,7 @@ impl Scanner {
         };
 
         // Check for git branch if this is a directory
-        let git_branch = if metadata.is_dir() {
+        let git_branch = if metadata.is_dir() && depth <= 2 {
             Self::get_git_branch(path)
         } else {
             None
@@ -1938,22 +1959,23 @@ impl Scanner {
     /// Reads directly from .git/HEAD for speed (no subprocess).
     fn get_git_branch(path: &Path) -> Option<String> {
         let git_dir = path.join(".git");
-        if !git_dir.exists() {
+        let file_type = fs::symlink_metadata(&git_dir).ok()?.file_type();
+        if !file_type.is_dir() {
             return None;
         }
 
-        // Read .git/HEAD to get the current ref
         let head_path = git_dir.join("HEAD");
-        let head_content = std::fs::read_to_string(&head_path).ok()?;
-        let head_content = head_content.trim();
+        let head = fs::read(&head_path).ok()?;
+        let trimmed = head
+            .iter()
+            .rposition(|b| !matches!(b, b'\n' | b'\r' | b' '))
+            .map(|end| &head[..=end])
+            .unwrap_or(&[]);
+        let head_content = std::str::from_utf8(trimmed).ok()?;
 
-        // HEAD can be either:
-        // 1. "ref: refs/heads/branch-name" (normal branch)
-        // 2. A raw commit hash (detached HEAD)
         if let Some(branch_ref) = head_content.strip_prefix("ref: refs/heads/") {
             Some(branch_ref.to_string())
         } else if head_content.len() >= 7 {
-            // Detached HEAD - show abbreviated commit hash
             Some(format!(":{}", &head_content[..7]))
         } else {
             None
@@ -1985,18 +2007,17 @@ impl Scanner {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // On non-Linux Unix systems, we can't reliably detect filesystem type
-            // Just check for special paths
-            if let Some(path_str) = path.to_str() {
-                if path_str.starts_with("/proc") {
-                    return FilesystemType::Procfs;
-                } else if path_str.starts_with("/sys") {
-                    return FilesystemType::Sysfs;
-                } else if path_str.starts_with("/dev") {
-                    return FilesystemType::Devfs;
-                }
+            // Byte prefixes avoid a UTF-8 String allocation on every node.
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if bytes.starts_with(b"/proc") {
+                FilesystemType::Procfs
+            } else if bytes.starts_with(b"/sys") {
+                FilesystemType::Sysfs
+            } else if bytes.starts_with(b"/dev") {
+                FilesystemType::Devfs
+            } else {
+                FilesystemType::Unknown
             }
-            FilesystemType::Unknown
         }
     }
 
@@ -2206,16 +2227,19 @@ impl Scanner {
 
         // --- Rule 3: Check against default ignore patterns (GlobSet) ---
         // These patterns usually match file/directory names or relative paths within a project.
-        if let Some(ref default_ignore_set) = self.default_ignores {
-            // Check if the simple file/directory name matches any default pattern.
-            // (e.g., "node_modules" will match `path/to/project/node_modules`)
-            if let Some(file_name) = path.file_name() {
+        if let Some(file_name) = path.file_name() {
+            if let Some(name) = file_name.to_str() {
+                if self.ignore_names.contains(name) {
+                    return Ok(true);
+                }
+            }
+            if let Some(ref default_ignore_set) = self.default_ignores {
                 if default_ignore_set.is_match(Path::new(file_name)) {
                     return Ok(true);
                 }
             }
-            // Also check the path relative to the scan root against default patterns.
-            // This handles patterns like "*.pyc" or "build/outputs/".
+        }
+        if let Some(ref default_ignore_set) = self.default_ignores {
             if let Ok(relative_path_to_root) = path.strip_prefix(&self.root) {
                 if default_ignore_set.is_match(relative_path_to_root) {
                     return Ok(true);
@@ -2420,17 +2444,19 @@ impl Scanner {
             "name" | "a-to-z" => {
                 // Sort by name alphabetically (A to Z)
                 nodes.sort_by(|a, b| {
-                    let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                    let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                    name_a.cmp(&name_b)
+                    a.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .cmp(b.path.file_name().unwrap_or_default())
                 });
             }
             "z-to-a" => {
                 // Sort by name reverse alphabetically (Z to A)
                 nodes.sort_by(|a, b| {
-                    let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                    let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                    name_b.cmp(&name_a)
+                    b.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .cmp(a.path.file_name().unwrap_or_default())
                 });
             }
             "size" | "largest" => {
@@ -2452,16 +2478,14 @@ impl Scanner {
             "type" => {
                 // Sort by file extension, then by name
                 nodes.sort_by(|a, b| {
-                    let ext_a = a.path.extension().unwrap_or_default().to_string_lossy();
-                    let ext_b = b.path.extension().unwrap_or_default().to_string_lossy();
-                    match ext_a.cmp(&ext_b) {
-                        std::cmp::Ordering::Equal => {
-                            let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                            let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                            name_a.cmp(&name_b)
-                        }
-                        other => other,
-                    }
+                    let ext_a = a.path.extension().unwrap_or_default();
+                    let ext_b = b.path.extension().unwrap_or_default();
+                    ext_a.cmp(ext_b).then_with(|| {
+                        a.path
+                            .file_name()
+                            .unwrap_or_default()
+                            .cmp(b.path.file_name().unwrap_or_default())
+                    })
                 });
             }
             _ => {
@@ -2549,6 +2573,45 @@ mod tests {
             (receiver.into_iter().collect(), stats)
         } else {
             scanner.scan().unwrap()
+        }
+    }
+
+    #[test]
+    fn ignore_names_match_plain_default_patterns() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let scanner = Scanner::new(
+            temp.path(),
+            ScannerConfig {
+                max_depth: 1,
+                use_default_ignores: true,
+                respect_gitignore: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for pattern in DEFAULT_IGNORE_PATTERNS {
+            let bytes = pattern.as_bytes();
+            let plain = !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'$'));
+            let path = temp.path().join(pattern.trim_start_matches('/'));
+            if plain {
+                assert!(
+                    scanner.ignore_names.contains(*pattern),
+                    "plain pattern {pattern} missing from ignore_names"
+                );
+                assert!(
+                    scanner.should_ignore(&path).unwrap(),
+                    "plain name {pattern} should be ignored before the glob set"
+                );
+            } else {
+                assert!(
+                    !scanner.ignore_names.contains(*pattern),
+                    "glob {pattern} must stay out of the exact-name set"
+                );
+            }
         }
     }
 

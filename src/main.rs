@@ -707,6 +707,10 @@ async fn main() -> Result<()> {
         return handle_mcp_print_config(cli.scan_opts.sse_port).await;
     }
 
+    if let Some(prompt) = cli.ask_ai {
+        return handle_ask_ai(&prompt).await;
+    }
+
     // Handle security commands
     if let Some(path) = &cli.security_scan {
         return handle_security_scan(path).await;

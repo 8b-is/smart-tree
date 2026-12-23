@@ -1233,6 +1233,7 @@ pub async fn dispatch_consolidated_tool(
         "security" | "custodian" => handle_security(params, ctx).await?,
         "ontology" | "sovereign_ontology" => handle_ontology(params, ctx).await?,
         "partner" | "wa" | "wastream" | "discord" => handle_partner(params, ctx).await?,
+        "ask_ai" => super::ask_ai::handle(params).await?,
         "g8t" | "capsela" | "foken" | "g8t_capsela" => {
             let p = params.unwrap_or_else(|| json!({}));
             crate::g8t_integration::handle_g8t_mcp_action(&p)?

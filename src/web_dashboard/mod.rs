@@ -21,6 +21,7 @@ pub mod state_sync;
 pub mod voice;
 mod websocket;
 
+pub use assets::FAVICON_ICO;
 pub use mcp_http::{create_mcp_context, mcp_router, SharedMcpContext};
 pub use server::start_server;
 pub use state_sync::{McpActivityState, UserHintsQueue};

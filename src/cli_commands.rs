@@ -1565,6 +1565,37 @@ pub async fn handle_mcp_print_config(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// `st --ask-ai PROMPT` — one second opinion from the configured upstream.
+///
+/// The other model sees only `prompt`. Same client the `ask_ai` MCP tool uses,
+/// so the setup wizard and the tool cannot drift apart.
+pub async fn handle_ask_ai(prompt: &str) -> Result<()> {
+    if prompt.trim().is_empty() {
+        anyhow::bail!("ask-ai: prompt is empty. Put every fact the other model needs in it.");
+    }
+    let model = std::env::var("ST_ASK_AI_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "llama3.2".to_string());
+    let base = std::env::var("ST_ASK_AI_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+    let key = std::env::var("ST_ASK_AI_KEY")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let messages = vec![serde_json::json!({"role": "user", "content": prompt})];
+    let answer = crate::llm_client::call_openai_compatible_with_model(
+        &base,
+        key.as_deref(),
+        &model,
+        &messages,
+    )
+    .await?;
+    println!("{answer}");
+    Ok(())
+}
+
 /// Start the Smart Tree daemon in the background
 pub async fn handle_daemon_start(port: u16) -> Result<()> {
     use crate::daemon_client::DaemonStatus;

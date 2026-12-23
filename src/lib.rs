@@ -134,9 +134,11 @@ pub mod collaboration;
 // Authentication - GitHub OAuth for i1.is and collaboration
 pub mod auth;
 
+// OpenAI-compatible client for the ask_ai second-opinion tool.
+pub mod llm_client;
+
 // Emoji mapping - bringing life to file types!
 pub mod emoji_mapper;
-// pub mod emotional_depth; // 🎭 Smart Tree has feelings about directories! TODO: Fix implementation
 
 // Re-export key items from the `scanner` module for easier access.
 // This means users of the `st` library can use `st::Scanner`

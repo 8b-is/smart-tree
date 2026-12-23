@@ -4,7 +4,7 @@ exclude = ["marqant"]  # Marqant is a git submodule with its own Cargo.toml
 
 [package]
 name = "smart-tree"
-version = "24.4.3"
+version = "24.4.4"
 edition = "2021"
 build = "build.rs"
 authors = ["8bit-wraith", "Claude", "Omni", "8b-is Team"]
@@ -293,4 +293,26 @@ full-voice = ["full"]
 lto = "thin"
 codegen-units = 16
 strip = true
+opt-level = 3
+
+# Inner-loop profile. `cargo build` / `cargo test` stay incremental:
+# no LTO, no strip, parallel codegen. Use `cargo build --profile devfast`
+# when you want a runnable binary without waiting on release LTO.
+[profile.devfast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+opt-level = 1
+debug = "line-tables-only"
+
+# Local daemon binary. Faster than fat LTO, still optimized.
+# `cargo +nightly build --profile fastlocal --bin st`
+[profile.fastlocal]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = false
+strip = "symbols"
 opt-level = 3
