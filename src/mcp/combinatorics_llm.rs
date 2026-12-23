@@ -4614,7 +4614,29 @@ pub async fn evaluate_jsonrpc_payload(
 
     match method.as_str() {
         "initialize" | "server/discover" => {
-            let version = crate::mcp::requested_protocol_version(Some(&params));
+            let version = match crate::mcp::classify_protocol_version(
+                crate::mcp::declared_protocol_version(Some(&params)),
+            ) {
+                crate::mcp::ProtocolChoice::Supported(version) => version,
+                crate::mcp::ProtocolChoice::Absent => {
+                    crate::mcp::MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
+                }
+                crate::mcp::ProtocolChoice::Unsupported(requested) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::mcp::MCP_UNSUPPORTED_PROTOCOL_CODE,
+                            "message": "Unsupported protocol version",
+                            "data": {
+                                "supported": crate::mcp::MCP_SUPPORTED_PROTOCOL_VERSIONS,
+                                "requested": requested
+                            }
+                        }
+                    }));
+                }
+            };
+            let modern = version == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION;
             let mut result = if method == "server/discover" {
                 crate::mcp::discover_result()
             } else {
@@ -4629,13 +4651,13 @@ pub async fn evaluate_jsonrpc_payload(
                     }
                 })
             };
-            result = crate::mcp::stamp_modern_result(result, version == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION);
+            result = crate::mcp::stamp_modern_result(result, modern);
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": result
             }))
-        },
+        }
         "ping" => {
             let result = crate::mcp::stamp_modern_result(
                 json!({}),
@@ -4647,7 +4669,7 @@ pub async fn evaluate_jsonrpc_payload(
                 "id": id,
                 "result": result
             }))
-        },
+        }
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,

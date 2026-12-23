@@ -630,27 +630,28 @@ pub const MCP_STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
 /// JSON-RPC code for `UnsupportedProtocolVersionError` (spec 2026-07-28).
 pub const MCP_UNSUPPORTED_PROTOCOL_CODE: i64 = -32022;
 
-/// Pick the protocol revision a legacy `initialize` result should echo.
+/// Last revision that still opens with the `initialize` handshake.
 ///
-/// Spec through 2025-11-25: answer with the requested version when we speak it,
-/// otherwise answer with the latest version we support.
-pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static str {
-    client_requested
-        .and_then(|requested| {
-            MCP_SUPPORTED_PROTOCOL_VERSIONS
-                .iter()
-                .copied()
-                .find(|supported| *supported == requested)
-        })
-        .unwrap_or(MCP_LATEST_PROTOCOL_VERSION)
+/// Omitting the version is this revision, not the stateless one. A client that
+/// wants 2026-07-28 has to say so.
+pub const MCP_LEGACY_DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// A version the caller named, and whether we speak it.
+pub enum ProtocolChoice {
+    /// No version was present. Legacy callers mean the initialize era.
+    Absent,
+    /// A revision in `MCP_SUPPORTED_PROTOCOL_VERSIONS`.
+    Supported(&'static str),
+    /// Named, but not a revision we implement.
+    Unsupported(String),
 }
 
-/// Read the version a request is speaking.
+/// Read the version string a request actually carried, without guessing.
 ///
 /// Modern clients put it in `params._meta`. Legacy initialize puts it at the
-/// top of `params`. An absent version is treated as the latest we speak.
-pub fn requested_protocol_version(params: Option<&Value>) -> &'static str {
-    let requested = params.and_then(|params| {
+/// top of `params`. An empty string is the same as leaving it out.
+pub fn declared_protocol_version(params: Option<&Value>) -> Option<&str> {
+    let declared = params.and_then(|params| {
         params
             .get("_meta")
             .and_then(|meta| meta.get(MCP_PROTOCOL_VERSION_META))
@@ -658,12 +659,54 @@ pub fn requested_protocol_version(params: Option<&Value>) -> &'static str {
             .or_else(|| params.get("protocol_version"))
             .and_then(|v| v.as_str())
     });
-    negotiate_protocol_version(requested)
+    declared.filter(|version| !version.is_empty())
 }
 
-/// True when the request is using the stateless 2026-07-28 era.
+/// Classify a declared version. Unknown versions do not fall forward.
+pub fn classify_protocol_version(client_requested: Option<&str>) -> ProtocolChoice {
+    match client_requested.filter(|version| !version.is_empty()) {
+        None => ProtocolChoice::Absent,
+        Some(requested) => MCP_SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|supported| *supported == requested)
+            .map(ProtocolChoice::Supported)
+            .unwrap_or_else(|| ProtocolChoice::Unsupported(requested.to_string())),
+    }
+}
+
+/// Pick the protocol revision a legacy `initialize` result should echo.
+///
+/// A supported request is echoed. Omitting the version answers `2025-11-25`,
+/// because `initialize` is the handshake for that era and earlier. An unknown
+/// version also stays on that legacy answer here; HTTP rejects it with
+/// `-32022` before this helper runs.
+pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static str {
+    match classify_protocol_version(client_requested) {
+        ProtocolChoice::Supported(version) => version,
+        ProtocolChoice::Absent | ProtocolChoice::Unsupported(_) => {
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
+        }
+    }
+}
+
+/// Read the version a request is speaking.
+///
+/// A missing version is the legacy default. An unsupported version is not
+/// promoted to 2026-07-28; callers that can return an error should use
+/// `classify_protocol_version` instead of this fallback.
+pub fn requested_protocol_version(params: Option<&Value>) -> &'static str {
+    negotiate_protocol_version(declared_protocol_version(params))
+}
+
+/// True only when the request names the stateless 2026-07-28 era.
+///
+/// Absence is not modern. An unknown `_meta` version is not modern either.
 pub fn is_modern_protocol(params: Option<&Value>) -> bool {
-    requested_protocol_version(params) == MCP_STATELESS_PROTOCOL_VERSION
+    matches!(
+        classify_protocol_version(declared_protocol_version(params)),
+        ProtocolChoice::Supported(MCP_STATELESS_PROTOCOL_VERSION)
+    )
 }
 
 /// `server/discover` result for spec 2026-07-28.
@@ -1104,17 +1147,14 @@ mod tests {
     }
 
     #[test]
-    fn negotiate_protocol_version_echoes_supported_and_falls_forward() {
+    fn negotiate_protocol_version_echoes_supported_and_stays_legacy() {
         assert_eq!(
             negotiate_protocol_version(None),
-            MCP_LATEST_PROTOCOL_VERSION
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
         );
         assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
         assert_eq!(negotiate_protocol_version(Some("2025-11-25")), "2025-11-25");
-        assert_eq!(
-            negotiate_protocol_version(Some("2026-07-28")),
-            "2026-07-28"
-        );
+        assert_eq!(negotiate_protocol_version(Some("2026-07-28")), "2026-07-28");
         let modern = json!({
             "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
         });
@@ -1126,18 +1166,32 @@ mod tests {
         assert!(stamp_modern_result(json!({"tools": []}), false)
             .get("resultType")
             .is_none());
+        assert!(!is_modern_protocol(None));
+        assert!(!is_modern_protocol(Some(&json!({}))));
+        let unknown = json!({
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" }
+        });
+        assert!(!is_modern_protocol(Some(&unknown)));
+        assert!(matches!(
+            classify_protocol_version(Some("1999-01-01")),
+            ProtocolChoice::Unsupported(_)
+        ));
         let discovered = discover_result();
         assert_eq!(discovered["resultType"], "complete");
         assert_eq!(discovered["supportedVersions"][0], "2026-07-28");
         assert_eq!(discovered["ttlMs"], 3_600_000);
         assert_eq!(discovered["cacheScope"], "public");
+        assert!(
+            discovered["capabilities"].get("logging").is_none(),
+            "discover does not advertise logging"
+        );
         assert_eq!(
             negotiate_protocol_version(Some("1999-01-01")),
-            MCP_LATEST_PROTOCOL_VERSION
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
         );
         assert_eq!(
             negotiate_protocol_version(Some("")),
-            MCP_LATEST_PROTOCOL_VERSION
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
         );
     }
 
