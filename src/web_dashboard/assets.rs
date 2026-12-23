@@ -20,3 +20,6 @@ pub const XTERM_FIT_JS: &str = include_str!("assets/xterm-addon-fit.min.js");
 
 /// marked.js markdown renderer
 pub const MARKED_JS: &str = include_str!("assets/marked.min.js");
+
+/// 16x16 tree favicon. Browsers request `/favicon.ico` on every dashboard load.
+pub const FAVICON_ICO: &[u8] = include_bytes!("assets/favicon.ico");

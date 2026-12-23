@@ -68,36 +68,24 @@ impl ClassicFormatter {
 
     /// Get terminal characters with gradient background based on file size
     /// Returns formatted string with gradient background that fades to the right
-    fn get_terminal_chars(&self, file_size: u64, is_last: bool) -> String {
+    fn append_terminal_chars(&self, file_size: u64, is_last: bool, out: &mut String) {
         let base_char = if is_last { "└── " } else { "├── " };
-
         if self.no_emoji || !self.use_color {
-            // No color/emoji mode - just return plain characters
-            return base_char.to_string();
+            out.push_str(base_char);
+            return;
         }
-
-        // Calculate gradient intensity based on file size (0-100)
         let intensity = self.calculate_gradient_intensity(file_size);
-
-        // Create gradient background that fades from left to right
-        self.apply_gradient_background(base_char, intensity)
+        self.apply_gradient_background(base_char, intensity, out);
     }
 
-    /// Get continuation characters with gradient background
-    /// Returns formatted string with gradient background for vertical lines
-    fn get_continuation_chars(&self, file_size: u64, is_vertical: bool) -> String {
+    fn append_continuation_chars(&self, file_size: u64, is_vertical: bool, out: &mut String) {
         let base_char = if is_vertical { "│   " } else { "    " };
-
         if self.no_emoji || !self.use_color {
-            // No color/emoji mode - just return plain characters
-            return base_char.to_string();
+            out.push_str(base_char);
+            return;
         }
-
-        // Calculate gradient intensity based on file size
         let intensity = self.calculate_gradient_intensity(file_size);
-
-        // Create gradient background that fades from left to right
-        self.apply_gradient_background(base_char, intensity)
+        self.apply_gradient_background(base_char, intensity, out);
     }
 
     /// Calculate gradient intensity (0-100) based on file size
@@ -127,31 +115,24 @@ impl ClassicFormatter {
 
     /// Apply solid gradient background blocks based on file size intensity
     /// Creates stunning visual hierarchy with darker, more visible colors!
-    fn apply_gradient_background(&self, text: &str, intensity: u8) -> String {
-        let chars: Vec<char> = text.chars().collect();
-        let mut result = String::new();
-
-        // Choose solid background color based on intensity level
+    fn apply_gradient_background(&self, text: &str, intensity: u8, out: &mut String) {
         let bg_color = match intensity {
-            50..=60 => "\x1b[48;5;17m",  // Small files: Dark blue block
-            61..=70 => "\x1b[48;5;22m",  // Medium files: Dark green block
-            71..=75 => "\x1b[48;5;58m",  // Large files: Dark yellow/brown block
-            76..=80 => "\x1b[48;5;94m",  // 100-200MB: Dark orange block (60%)
-            81..=85 => "\x1b[48;5;130m", // 200-500MB: Darker orange block (70%)
-            86..=90 => "\x1b[48;5;124m", // 500MB-1GB: Dark red block (80%)
-            91..=95 => "\x1b[48;5;88m",  // 1-4GB: Very dark red block (90%)
-            96..=100 => "\x1b[48;5;52m", // 4GB+: Maximum dark red block (100%)
-            _ => "\x1b[48;5;236m",       // Fallback: Dark gray
+            50..=60 => "\x1b[48;5;17m",
+            61..=70 => "\x1b[48;5;22m",
+            71..=75 => "\x1b[48;5;58m",
+            76..=80 => "\x1b[48;5;94m",
+            81..=85 => "\x1b[48;5;130m",
+            86..=90 => "\x1b[48;5;124m",
+            91..=95 => "\x1b[48;5;88m",
+            96..=100 => "\x1b[48;5;52m",
+            _ => "\x1b[48;5;236m",
         };
 
-        // Apply solid background to entire tree structure as a block
-        for &ch in chars.iter() {
-            result.push_str(&format!("{}{}", bg_color, ch));
+        for ch in text.chars() {
+            out.push_str(bg_color);
+            out.push(ch);
         }
-
-        // Add reset at the end to prevent color bleeding
-        result.push_str("\x1b[0m");
-        result
+        out.push_str("\x1b[0m");
     }
 
     /// Get context-aware emoji based on file type and node properties
@@ -631,122 +612,103 @@ impl ClassicFormatter {
         }
     }
 
-    fn format_node(&self, node: &FileNode, is_last: &[bool], root_path: &Path) -> String {
-        let mut prefix = String::new();
-
-        // Build tree prefix with gradient backgrounds based on file size
-        // Larger files get more intense gradient backgrounds that fade to the right
-
+    fn format_node_into(&self, line: &mut String, node: &FileNode, is_last: &[bool], root_path: &Path) {
+        let prefix_end_empty = is_last.is_empty();
         for (i, &last) in is_last.iter().enumerate() {
             if i == is_last.len() - 1 {
-                // Terminal connectors (last level) - with gradient background
-                let terminal_chars = self.get_terminal_chars(node.size, last);
-                prefix.push_str(&terminal_chars);
+                self.append_terminal_chars(node.size, last, line);
             } else {
-                // Continuation lines (intermediate levels) - with gradient background
-                let continuation_chars = self.get_continuation_chars(node.size, !last);
-                prefix.push_str(&continuation_chars);
+                self.append_continuation_chars(node.size, !last, line);
             }
         }
 
         let emoji = self.get_file_emoji(node);
-
-        // Determine what name to show based on path mode
-        let name = match self.path_mode {
+        let display_path: std::borrow::Cow<'_, str> = match self.path_mode {
             PathDisplayMode::Off => node
                 .path
                 .file_name()
                 .unwrap_or(node.path.as_os_str())
-                .to_string_lossy()
-                .to_string(),
+                .to_string_lossy(),
             PathDisplayMode::Relative => {
                 if node.path == root_path {
                     node.path
                         .file_name()
                         .unwrap_or(node.path.as_os_str())
                         .to_string_lossy()
-                        .to_string()
                 } else {
                     node.path
                         .strip_prefix(root_path)
                         .unwrap_or(&node.path)
                         .to_string_lossy()
-                        .to_string()
                 }
             }
-            PathDisplayMode::Full => node.path.display().to_string(),
+            PathDisplayMode::Full => node.path.to_string_lossy(),
         };
 
-        let size_str = if node.is_dir {
-            String::new()
+        if !prefix_end_empty {
+            line.push_str(emoji);
+            line.push(' ');
         } else {
-            format!(" ({})", format_size(node.size, BINARY))
-        };
+            line.push_str(emoji);
+            line.push(' ');
+        }
 
-        let indicator = if node.permission_denied {
-            " [*]"
-        } else if node.is_ignored {
-            " [ignored]"
-        } else {
-            ""
-        };
-
-        // Add search match indicator
-        let search_indicator = if let Some(matches) = &node.search_matches {
-            if matches.total_count > 0 {
-                let (line, col) = matches.first_match;
-                let truncated = if matches.truncated { ",TRUNCATED" } else { "" };
-                if matches.total_count > 1 {
-                    format!(
-                        " [FOUND:L{}:C{},{}x{}]",
-                        line, col, matches.total_count, truncated
-                    )
-                } else {
-                    format!(" [FOUND:L{}:C{}]", line, col)
-                }
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-
-        // Apply color to the name based on file category
-        let colored_name = if node.is_dir {
-            // Directories get bright yellow and bold
-            let dir_name = if self.use_color {
-                name.bright_yellow().bold().to_string()
-            } else {
-                name
-            };
-            // Add git branch if present
+        if node.is_dir && self.use_color {
+            use std::fmt::Write as _;
+            let _ = write!(line, "{}", display_path.as_ref().bright_yellow().bold());
             if let Some(ref branch) = node.git_branch {
-                let branch_display = if self.use_color {
-                    format!(" [{}]", branch.cyan())
-                } else {
-                    format!(" [{}]", branch)
-                };
-                format!("{}{}", dir_name, branch_display)
-            } else {
-                dir_name
+                let _ = write!(line, " [{}]", branch.cyan());
             }
         } else if let Some(color) = self.get_color_for_category(node.category) {
-            name.color(color).to_string()
+            if self.use_color && !node.is_dir {
+                use std::fmt::Write as _;
+                let _ = write!(line, "{}", display_path.as_ref().color(color));
+            } else {
+                line.push_str(display_path.as_ref());
+                if node.is_dir {
+                    if let Some(ref branch) = node.git_branch {
+                        line.push_str(" [");
+                        line.push_str(branch);
+                        line.push(']');
+                    }
+                }
+            }
         } else {
-            name
-        };
+            line.push_str(display_path.as_ref());
+            if node.is_dir {
+                if let Some(ref branch) = node.git_branch {
+                    line.push_str(" [");
+                    line.push_str(branch);
+                    line.push(']');
+                }
+            }
+        }
 
-        if is_last.is_empty() {
-            // Root node
-            format!(
-                "{} {}{}{}{}",
-                emoji, colored_name, size_str, indicator, search_indicator
-            )
-        } else {
-            format!(
-                "{}{} {}{}{}{}",
-                prefix, emoji, colored_name, size_str, indicator, search_indicator
-            )
+        if !node.is_dir {
+            line.push_str(" (");
+            line.push_str(&format_size(node.size, BINARY));
+            line.push(')');
+        }
+        if node.permission_denied {
+            line.push_str(" [*]");
+        } else if node.is_ignored {
+            line.push_str(" [ignored]");
+        }
+        if let Some(matches) = &node.search_matches {
+            if matches.total_count > 0 {
+                let (found_line, col) = matches.first_match;
+                use std::fmt::Write as _;
+                if matches.total_count > 1 {
+                    let truncated = if matches.truncated { ",TRUNCATED" } else { "" };
+                    let _ = write!(
+                        line,
+                        " [FOUND:L{found_line}:C{col},{}x{truncated}]",
+                        matches.total_count
+                    );
+                } else {
+                    let _ = write!(line, " [FOUND:L{found_line}:C{col}]");
+                }
+            }
         }
     }
 }
@@ -761,8 +723,11 @@ impl Formatter for ClassicFormatter {
     ) -> Result<()> {
         let tree_structure = self.build_tree_structure(nodes, root_path);
 
+        let mut line = String::with_capacity(128);
         for (node, is_last) in tree_structure {
-            writeln!(writer, "{}", self.format_node(&node, &is_last, root_path))?;
+            line.clear();
+            self.format_node_into(&mut line, &node, &is_last, root_path);
+            writeln!(writer, "{line}")?;
         }
 
         // Print summary

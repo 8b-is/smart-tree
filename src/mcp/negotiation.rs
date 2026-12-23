@@ -49,11 +49,17 @@ pub async fn handle_negotiate_session(
 
 /// Handle initialize with session awareness
 pub async fn handle_session_aware_initialize(
-    _params: Option<Value>,
+    params: Option<Value>,
     context: Arc<McpContext>,
 ) -> Result<Value> {
     // Check for compression hints in environment
     let compression_mode = CompressionMode::from_env();
+    let requested = params.as_ref().and_then(|p| {
+        p.get("protocolVersion")
+            .or_else(|| p.get("protocol_version"))
+            .and_then(|v| v.as_str())
+    });
+    let protocol_version = super::negotiate_protocol_version(requested);
 
     // Create initial session
     let session = McpSession::from_context(None);
@@ -68,7 +74,7 @@ pub async fn handle_session_aware_initialize(
     };
 
     Ok(json!({
-        "protocolVersion": "2025-06-18",
+        "protocolVersion": protocol_version,
         "serverInfo": {
             "name": "smart-tree",
             "version": env!("CARGO_PKG_VERSION"),

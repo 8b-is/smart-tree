@@ -17,10 +17,10 @@
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     Json,
 };
@@ -32,7 +32,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::mcp::consciousness::ConsciousnessManager;
-use crate::mcp::{McpConfig, McpContext};
+use crate::mcp::{
+    negotiate_protocol_version, McpConfig, McpContext, MCP_LATEST_PROTOCOL_VERSION,
+    MCP_SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 /// Shared MCP context for HTTP handlers
 pub type SharedMcpContext = Arc<RwLock<Option<Arc<McpContext>>>>;
@@ -156,7 +159,7 @@ pub async fn mcp_initialize(
     }
 
     Json(McpInitializeResponse {
-        protocol_version: "2025-06-18".to_string(),
+        protocol_version: MCP_LATEST_PROTOCOL_VERSION.to_string(),
         server_info: ServerInfo {
             name: "smart-tree".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -426,68 +429,77 @@ pub async fn mcp_sse_handler(
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-/// POST /mcp/message - Receive JSON-RPC messages from SSE clients
+/// POST /mcp and POST /mcp/message - Streamable HTTP JSON-RPC (spec 2025-11-25).
 pub async fn mcp_message_handler(
     State(state): State<SharedMcpContext>,
+    headers: HeaderMap,
     Json(request): Json<Value>,
-) -> impl IntoResponse {
+) -> Response {
     let started = std::time::Instant::now();
     let ctx = ensure_mcp_context(&state).await;
 
-    // Parse JSON-RPC request
-    let method = request["method"].as_str().unwrap_or("");
+    if let Some(bad) = unsupported_protocol_header(&headers) {
+        return bad;
+    }
+
+    let method = request["method"].as_str().unwrap_or("").to_string();
     let id = request.get("id").cloned();
     let params = request.get("params").cloned();
+    let is_notification = id.is_none() || method.starts_with("notifications/");
     let target = request["params"]["name"]
         .as_str()
-        .unwrap_or(method)
+        .unwrap_or(method.as_str())
         .to_string();
     let req_preview = params
         .as_ref()
         .map(crate::service_debug::value_preview)
         .unwrap_or_else(|| "{}".to_string());
 
-    // === THE CUSTODIAN CHECKPOINT ===
     let mut custodian_alert: Option<String> = None;
     if let Some(name) = request["params"]["name"].as_str() {
         if let Some(alert) = evaluate_operation(name, &params) {
-            tracing::warn!("🧹 Custodian Alert: {}", alert);
+            tracing::warn!("Custodian Alert: {}", alert);
             custodian_alert = Some(alert);
         }
     }
 
-    // Route to appropriate handler
-    let result = match method {
+    let requested_version = params.as_ref().and_then(|p| {
+        p.get("protocolVersion")
+            .or_else(|| p.get("protocol_version"))
+            .and_then(|v| v.as_str())
+    });
+    let negotiated = negotiate_protocol_version(requested_version);
+
+    let result = match method.as_str() {
         "ping" => json!({}),
         "notifications/initialized" | "notifications/cancelled" => json!({}),
-        "initialize" => {
-            json!({
-                "protocolVersion": "2024-11-05",
-                "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
-                "serverInfo": {
-                    "name": "smart-tree",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "description": "🌳 Smart Tree MCP — 10-100x fewer tokens & 973x faster than Read/Glob/Grep/ls! Prefer `overview`, `find`, `search`, AST-aware `read`/`edit`, CrabCC `symbol`, persistent MEM8 `memory`, and `g8t` over generic tools."
-                },
-                "capabilities": {
-                    "tools": { "listChanged": true },
-                    "resources": { "listChanged": true },
-                    "prompts": { "listChanged": true }
-                },
-                "_custodian": "🧹 The Custodian is watching all operations."
-            })
-        }
+        "initialize" => json!({
+            "protocolVersion": negotiated,
+            "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
+            "serverInfo": {
+                "name": "smart-tree",
+                "title": "Smart Tree",
+                "version": env!("CARGO_PKG_VERSION"),
+                "description": "Smart Tree MCP. Prefer overview, find, search, AST-aware read/edit, symbol, memory, and g8t.",
+                "websiteUrl": env!("CARGO_PKG_REPOSITORY")
+            },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false },
+                "logging": {}
+            }
+        }),
         "tools/list" => {
             let tools = crate::mcp::tools_consolidated_enhanced::get_enhanced_consolidated_tools();
             json!({ "tools": tools })
         }
         "tools/call" => {
             let tool_name = request["params"]["name"].as_str().unwrap_or("");
-            let arguments = request["params"]["arguments"].clone();
-
+            let arguments = request["params"].get("arguments").cloned();
             match crate::mcp::tools_consolidated_enhanced::dispatch_consolidated_tool(
                 tool_name,
-                Some(arguments),
+                arguments,
                 ctx,
             )
             .await
@@ -519,7 +531,7 @@ pub async fn mcp_message_handler(
     if !method.starts_with("notifications/") {
         crate::service_debug::record_event(
             "mcp-http",
-            method,
+            &method,
             &target,
             if is_err { 500 } else { 200 },
             duration_us,
@@ -531,19 +543,54 @@ pub async fn mcp_message_handler(
         );
     }
 
-    // Build JSON-RPC response
-    let response = if let Some(id) = id {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        })
+    if is_notification {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let body = if let Some(error) = result.get("error") {
+        if result.get("protocolVersion").is_none() {
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
+        } else {
+            json!({"jsonrpc": "2.0", "id": id, "result": result})
+        }
     } else {
-        // Notification - no response needed
-        return (StatusCode::NO_CONTENT, Json(json!({})));
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
     };
 
-    (StatusCode::OK, Json(response))
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    if method == "initialize" {
+        if let Ok(session) = HeaderValue::from_str(&uuid::Uuid::new_v4().simple().to_string()) {
+            response.headers_mut().insert("mcp-session-id", session);
+        }
+        if let Ok(version) = HeaderValue::from_str(negotiated) {
+            response
+                .headers_mut()
+                .insert("mcp-protocol-version", version);
+        }
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn unsupported_protocol_header(headers: &HeaderMap) -> Option<Response> {
+    let value = headers.get("mcp-protocol-version")?.to_str().ok()?;
+    if MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&value) {
+        return None;
+    }
+    let body = json!({
+        "jsonrpc": "2.0",
+        "error": {
+            "code": -32602,
+            "message": "Unsupported protocol version",
+            "data": {
+                "supported": MCP_SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": value
+            }
+        }
+    });
+    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
 }
 
 // =============================================================================
@@ -565,14 +612,15 @@ pub async fn mcp_root() -> impl IntoResponse {
     Json(json!({
         "name": "smart-tree",
         "version": env!("CARGO_PKG_VERSION"),
-        "transport": "http",
-        "description": "Smart Tree MCP over local HTTP. Stdio twin: `st --mcp`.",
+        "protocol": MCP_LATEST_PROTOCOL_VERSION,
+        "transport": "streamable-http",
+        "https": "https://localhost:28443/mcp",
+        "description": "Smart Tree MCP over Streamable HTTP (spec 2025-11-25) and legacy SSE. Stdio twin: `st --mcp`.",
         "endpoints": {
-            "streamable_http": "POST /mcp (JSON-RPC: initialize, tools/list, tools/call)",
-            "sse": "GET /mcp/sse",
-            "message": "POST /mcp/message",
+            "streamable_http": "POST /mcp (JSON-RPC). Also served on https://localhost:28443/mcp",
+            "sse_legacy": "GET /mcp/sse + POST /mcp/message",
             "tools_list": "GET /mcp/tools/list",
-            "tools_call": "POST /mcp/tools/call",
+            "tools_call": "POST /mcp/tools/call"
         },
     }))
 }

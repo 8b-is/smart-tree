@@ -605,6 +605,29 @@ impl McpServer {
 
 // Handler implementations
 
+/// Latest MCP revision this server implements (spec 2025-11-25).
+/// Older clients are echoed back when they request a revision we still speak.
+pub const MCP_LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Revisions we can honestly negotiate, newest first.
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Pick the protocol revision for an `initialize` result.
+///
+/// Spec: if the client asks for a version we support, answer with that exact
+/// version. Otherwise answer with the latest version we support.
+pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static str {
+    client_requested
+        .and_then(|requested| {
+            MCP_SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|supported| *supported == requested)
+        })
+        .unwrap_or(MCP_LATEST_PROTOCOL_VERSION)
+}
+
 /// Top-level MCP `instructions` advertised during `initialize` so AI Agent hosts
 /// (Antigravity, OpenCode, Crush, Cursor, Windsurf, Cline, etc.) inject clear reasons
 /// why the model should prefer Smart Tree's tools over generic/built-in tools.
@@ -651,6 +674,12 @@ pub const MCP_SERVER_INSTRUCTIONS: &str = "\
 
 async fn handle_initialize(params: Option<Value>, _ctx: Arc<McpContext>) -> Result<Value> {
     // Check if client supports compression from their request
+    let requested = params.as_ref().and_then(|p| {
+        p.get("protocolVersion")
+            .or_else(|| p.get("protocol_version"))
+            .and_then(|v| v.as_str())
+    });
+    let protocol_version = negotiate_protocol_version(requested);
     if let Some(params) = params {
         compression_manager::check_client_compression_support(&params);
     }
@@ -662,7 +691,7 @@ async fn handle_initialize(params: Option<Value>, _ctx: Arc<McpContext>) -> Resu
     let compression_test = compression_manager::create_compression_test();
 
     Ok(json!({
-        "protocolVersion": "2025-06-18",
+        "protocolVersion": protocol_version,
         "instructions": MCP_SERVER_INSTRUCTIONS,
         "capabilities": {
             "tools": {

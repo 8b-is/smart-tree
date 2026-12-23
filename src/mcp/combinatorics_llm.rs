@@ -4617,7 +4617,7 @@ pub async fn evaluate_jsonrpc_payload(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {
                     "tools": { "listChanged": false }
                 },
