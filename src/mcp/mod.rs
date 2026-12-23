@@ -599,11 +599,7 @@ impl McpServer {
             }
         };
 
-        // Smart compress the response if needed
-        let mut response_value = serde_json::to_value(&response)?;
-        compression_manager::smart_compress_mcp_response(&mut response_value)?;
-
-        Ok(serde_json::to_string(&response_value)?)
+        Ok(serde_json::to_string(&response)?)
     }
 }
 

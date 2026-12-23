@@ -605,9 +605,9 @@ async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOu
         },
     };
 
-    let (body, is_err, preview_src) = match &outcome {
+    let (body, is_err) = match outcome {
         CallOutcome::Result(result) => {
-            let result = crate::mcp::stamp_modern_result(result.clone(), modern);
+            let result = crate::mcp::stamp_modern_result(result, modern);
             let tool_failed = result
                 .get("isError")
                 .and_then(|v| v.as_bool())
@@ -615,7 +615,6 @@ async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOu
             (
                 json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 tool_failed,
-                result.clone(),
             )
         }
         CallOutcome::ProtocolError { code, message } => {
@@ -623,13 +622,12 @@ async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOu
             (
                 json!({"jsonrpc": "2.0", "id": id, "error": error}),
                 true,
-                error,
             )
         }
     };
 
     let duration_us = started.elapsed().as_micros() as u64;
-    let res_preview = crate::service_debug::value_preview(&preview_src);
+    let res_preview = crate::service_debug::value_preview(&body);
     crate::service_debug::record_event(
         "mcp-http",
         &method,

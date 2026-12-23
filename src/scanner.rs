@@ -1121,14 +1121,11 @@ impl Scanner {
                                 }
 
                                 // Send the (ignored) node through the channel.
-                                if sender.send(node.clone()).is_err() {
-                                    break; // Receiver has disconnected, stop scanning.
-                                }
-
-                                // Update stats for ignored items if they aren't permission-denied.
-                                // This ensures `show_ignored` gives a full picture.
                                 if !node.permission_denied {
                                     stats.update_file(&node);
+                                }
+                                if sender.send(node).is_err() {
+                                    break;
                                 }
                             }
                             // If this ignored item is a directory, tell WalkDir not to descend into it.
@@ -1175,13 +1172,11 @@ impl Scanner {
                                 }
 
                                 // Send the processed node through the channel.
-                                if sender.send(node.clone()).is_err() {
-                                    break; // Receiver disconnected.
-                                }
-
-                                // Update statistics for included, non-permission-denied items.
                                 if !node.permission_denied {
                                     stats.update_file(&node);
+                                }
+                                if sender.send(node).is_err() {
+                                    break;
                                 }
                             }
                         } else {
@@ -1214,11 +1209,10 @@ impl Scanner {
                                 break;
                             }
 
-                            if sender.send(node.clone()).is_err() {
-                                break; // Receiver disconnected.
-                            }
-                            // Still update stats (e.g., directory count) for permission-denied entries if shown.
                             stats.update_file(&node);
+                            if sender.send(node).is_err() {
+                                break;
+                            }
                         }
 
                         // Tell WalkDir not to try to descend into this unreadable directory.
