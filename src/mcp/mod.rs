@@ -790,12 +790,18 @@ pub const MCP_SERVER_INSTRUCTIONS: &str = "\
 
 async fn handle_initialize(params: Option<Value>, _ctx: Arc<McpContext>) -> Result<Value> {
     // Check if client supports compression from their request
-    let requested = params.as_ref().and_then(|p| {
-        p.get("protocolVersion")
-            .or_else(|| p.get("protocol_version"))
-            .and_then(|v| v.as_str())
-    });
-    let protocol_version = negotiate_protocol_version(requested);
+    let requested = declared_protocol_version(params.as_ref());
+    let protocol_version = match classify_protocol_version(requested) {
+        ProtocolChoice::Supported(MCP_STATELESS_PROTOCOL_VERSION) => {
+            // initialize is the legacy handshake. The stateless era uses
+            // server/discover, so do not echo 2026-07-28 from this method.
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
+        }
+        ProtocolChoice::Supported(version) => version,
+        ProtocolChoice::Absent | ProtocolChoice::Unsupported(_) => {
+            MCP_LEGACY_DEFAULT_PROTOCOL_VERSION
+        }
+    };
     if let Some(params) = params {
         compression_manager::check_client_compression_support(&params);
     }
@@ -819,8 +825,7 @@ async fn handle_initialize(params: Option<Value>, _ctx: Arc<McpContext>) -> Resu
             },
             "prompts": {
                 "listChanged": false
-            },
-            "logging": {}
+            }
         },
         "serverInfo": {
             "name": "smart-tree",

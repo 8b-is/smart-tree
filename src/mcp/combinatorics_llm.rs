@@ -4670,13 +4670,17 @@ pub async fn evaluate_jsonrpc_payload(
                 "result": result
             }))
         }
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": get_combinatorics_llm_mcp_tools()
-            }
-        })),
+        "tools/list" => {
+            let result = crate::mcp::stamp_modern_result(
+                json!({"tools": get_combinatorics_llm_mcp_tools()}),
+                crate::mcp::is_modern_protocol(Some(&params)),
+            );
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")
@@ -4712,6 +4716,10 @@ pub async fn evaluate_jsonrpc_payload(
                 })
             });
 
+            let tool_res = crate::mcp::stamp_modern_result(
+                tool_res,
+                crate::mcp::is_modern_protocol(Some(&params)),
+            );
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
