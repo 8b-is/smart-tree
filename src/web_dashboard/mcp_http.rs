@@ -429,7 +429,10 @@ pub async fn mcp_sse_handler(
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-/// POST /mcp and POST /mcp/message - Streamable HTTP JSON-RPC (spec 2025-11-25).
+/// POST /mcp and POST /mcp/message - Streamable HTTP JSON-RPC.
+///
+/// Spec 2026-07-28 is stateless (`server/discover`, per-request `_meta`).
+/// Clients on 2025-11-25 and earlier still use `initialize`.
 ///
 /// A JSON array is a batch. Each member is answered on its own, and a batch
 /// that is only notifications returns 202 with an empty body.
@@ -540,16 +543,20 @@ async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOu
     }
 
     let requested_version = params.as_ref().and_then(|p| {
-        p.get("protocolVersion")
+        p.get("_meta")
+            .and_then(|meta| meta.get(crate::mcp::MCP_PROTOCOL_VERSION_META))
+            .or_else(|| p.get("protocolVersion"))
             .or_else(|| p.get("protocol_version"))
             .and_then(|v| v.as_str())
     });
+    let modern = crate::mcp::is_modern_protocol(params.as_ref());
     let negotiated = negotiate_protocol_version(requested_version);
 
     // Tool payloads may contain an "error" field. That is a result, not a
     // JSON-RPC error. Only CallOutcome::ProtocolError becomes "error".
     let outcome = match method.as_str() {
         "ping" => CallOutcome::Result(json!({})),
+        "server/discover" => CallOutcome::Result(crate::mcp::discover_result()),
         "initialize" => CallOutcome::Result(json!({
             "protocolVersion": negotiated,
             "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
@@ -600,6 +607,7 @@ async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOu
 
     let (body, is_err, preview_src) = match &outcome {
         CallOutcome::Result(result) => {
+            let result = crate::mcp::stamp_modern_result(result.clone(), modern);
             let tool_failed = result
                 .get("isError")
                 .and_then(|v| v.as_bool())
@@ -717,9 +725,10 @@ pub async fn mcp_root() -> impl IntoResponse {
         "name": "smart-tree",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": MCP_LATEST_PROTOCOL_VERSION,
+        "supportedVersions": MCP_SUPPORTED_PROTOCOL_VERSIONS,
         "transport": "streamable-http",
         "https": "https://localhost:28443/mcp",
-        "description": "Smart Tree MCP over Streamable HTTP (spec 2025-11-25) and legacy SSE. Stdio twin: `st --mcp`.",
+        "description": "Smart Tree MCP. Latest spec 2026-07-28 (server/discover, stateless) plus the 2025-11-25 initialize handshake. Stdio twin: `st --mcp`.",
         "endpoints": {
             "streamable_http": "POST /mcp (JSON-RPC). Also served on https://localhost:28443/mcp",
             "sse_legacy": "GET /mcp/sse + POST /mcp/message",
@@ -882,6 +891,7 @@ mod tests {
                 assert_eq!(initialize, Some("2024-11-05"));
                 assert_eq!(body["result"]["protocolVersion"], "2024-11-05");
                 assert!(body["result"]["capabilities"]["logging"].is_object());
+                assert!(body["result"].get("resultType").is_none());
             }
             JsonRpcOutcome::Accepted => panic!("initialize must be answered"),
         }
@@ -905,5 +915,41 @@ mod tests {
             event.request_preview.chars().count()
         );
         assert!(event.request_preview.contains("truncated"));
+
+        let discover = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        match dispatch_jsonrpc(&state, discover).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(body["result"]["supportedVersions"][0], "2026-07-28");
+                assert_eq!(body["result"]["cacheScope"], "public");
+                assert_eq!(body["result"]["ttlMs"], 3_600_000);
+            }
+            JsonRpcOutcome::Accepted => panic!("server/discover must be answered"),
+        }
+
+        let modern_ping = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        match dispatch_jsonrpc(&state, modern_ping).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert_eq!(body["result"]["resultType"], "complete");
+            }
+            JsonRpcOutcome::Accepted => panic!("ping with an id must be answered"),
+        }
     }
 }

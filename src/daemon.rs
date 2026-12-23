@@ -1094,7 +1094,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<()> {
     println!("  - CLI Scan:     /cli/scan (thin-client endpoint!)");
     println!("  - CLI Stream:   /cli/stream (SSE streaming)");
     println!(
-        "  - MCP HTTP:     http://localhost:{}/mcp  (Streamable HTTP, spec 2025-11-25)",
+        "  - MCP HTTP:     http://localhost:{}/mcp  (Streamable HTTP, spec 2026-07-28)",
         config.port
     );
     println!("  - MCP HTTPS:    https://127.0.0.1:28443/mcp  (same routes, native TLS)");

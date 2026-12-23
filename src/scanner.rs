@@ -2450,17 +2450,19 @@ impl Scanner {
             "name" | "a-to-z" => {
                 // Sort by name alphabetically (A to Z)
                 nodes.sort_by(|a, b| {
-                    let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                    let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                    name_a.cmp(&name_b)
+                    a.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .cmp(b.path.file_name().unwrap_or_default())
                 });
             }
             "z-to-a" => {
                 // Sort by name reverse alphabetically (Z to A)
                 nodes.sort_by(|a, b| {
-                    let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                    let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                    name_b.cmp(&name_a)
+                    b.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .cmp(a.path.file_name().unwrap_or_default())
                 });
             }
             "size" | "largest" => {
@@ -2482,16 +2484,14 @@ impl Scanner {
             "type" => {
                 // Sort by file extension, then by name
                 nodes.sort_by(|a, b| {
-                    let ext_a = a.path.extension().unwrap_or_default().to_string_lossy();
-                    let ext_b = b.path.extension().unwrap_or_default().to_string_lossy();
-                    match ext_a.cmp(&ext_b) {
-                        std::cmp::Ordering::Equal => {
-                            let name_a = a.path.file_name().unwrap_or_default().to_string_lossy();
-                            let name_b = b.path.file_name().unwrap_or_default().to_string_lossy();
-                            name_a.cmp(&name_b)
-                        }
-                        other => other,
-                    }
+                    let ext_a = a.path.extension().unwrap_or_default();
+                    let ext_b = b.path.extension().unwrap_or_default();
+                    ext_a.cmp(ext_b).then_with(|| {
+                        a.path
+                            .file_name()
+                            .unwrap_or_default()
+                            .cmp(b.path.file_name().unwrap_or_default())
+                    })
                 });
             }
             _ => {

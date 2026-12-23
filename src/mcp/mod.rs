@@ -440,6 +440,7 @@ impl McpServer {
             return Ok(String::new()); // Return empty string to skip response
         }
 
+        let modern = is_modern_protocol(request.params.as_ref());
         let started = std::time::Instant::now();
         let req_method = request.method.clone();
         let req_target = request
@@ -457,6 +458,7 @@ impl McpServer {
         // Route the request
         let result = match request.method.as_str() {
             "ping" => Ok(json!({})),
+            "server/discover" => Ok(discover_result()),
             "initialize" => {
                 // Use session-aware initialization if ST_SESSION_AWARE is set
                 if std::env::var("ST_SESSION_AWARE").is_ok() {
@@ -533,6 +535,7 @@ impl McpServer {
         // Build response for requests only
         let response = match result {
             Ok(result) => {
+                let result = stamp_modern_result(result, modern);
                 let res_preview = crate::service_debug::value_preview(&result);
                 let tool_is_err = result
                     .get("isError")
@@ -606,18 +609,35 @@ impl McpServer {
 
 // Handler implementations
 
-/// Latest MCP revision this server implements (spec 2025-11-25).
-/// Older clients are echoed back when they request a revision we still speak.
-pub const MCP_LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+/// Latest MCP revision this server implements (spec 2026-07-28).
+///
+/// That revision is stateless: every request carries its version in `_meta`,
+/// and `server/discover` replaces the handshake. `initialize` stays for clients
+/// on 2025-11-25 and earlier.
+pub const MCP_LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
 
 /// Revisions we can honestly negotiate, newest first.
-pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 
-/// Pick the protocol revision for an `initialize` result.
+/// `_meta` key that carries the protocol version on spec 2026-07-28.
+pub const MCP_PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// First revision that dropped the `initialize` handshake.
+pub const MCP_STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// JSON-RPC code for `UnsupportedProtocolVersionError` (spec 2026-07-28).
+pub const MCP_UNSUPPORTED_PROTOCOL_CODE: i64 = -32022;
+
+/// Pick the protocol revision a legacy `initialize` result should echo.
 ///
-/// Spec: if the client asks for a version we support, answer with that exact
-/// version. Otherwise answer with the latest version we support.
+/// Spec through 2025-11-25: answer with the requested version when we speak it,
+/// otherwise answer with the latest version we support.
 pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static str {
     client_requested
         .and_then(|requested| {
@@ -627,6 +647,62 @@ pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static st
                 .find(|supported| *supported == requested)
         })
         .unwrap_or(MCP_LATEST_PROTOCOL_VERSION)
+}
+
+/// Read the version a request is speaking.
+///
+/// Modern clients put it in `params._meta`. Legacy initialize puts it at the
+/// top of `params`. An absent version is treated as the latest we speak.
+pub fn requested_protocol_version(params: Option<&Value>) -> &'static str {
+    let requested = params.and_then(|params| {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get(MCP_PROTOCOL_VERSION_META))
+            .or_else(|| params.get("protocolVersion"))
+            .or_else(|| params.get("protocol_version"))
+            .and_then(|v| v.as_str())
+    });
+    negotiate_protocol_version(requested)
+}
+
+/// True when the request is using the stateless 2026-07-28 era.
+pub fn is_modern_protocol(params: Option<&Value>) -> bool {
+    requested_protocol_version(params) == MCP_STATELESS_PROTOCOL_VERSION
+}
+
+/// `server/discover` result for spec 2026-07-28.
+///
+/// `ttlMs` and `cacheScope` are required on this result. Capabilities stay
+/// stable, so an hour of public caching is honest.
+pub fn discover_result() -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": MCP_SUPPORTED_PROTOCOL_VERSIONS,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false }
+        },
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": "smart-tree",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        },
+        "instructions": MCP_SERVER_INSTRUCTIONS,
+        "ttlMs": 3_600_000,
+        "cacheScope": "public"
+    })
+}
+
+/// Stamp `resultType: complete` when the caller is on the stateless era.
+pub fn stamp_modern_result(mut result: Value, modern: bool) -> Value {
+    if modern {
+        if let Value::Object(map) = &mut result {
+            map.entry("resultType").or_insert(json!("complete"));
+        }
+    }
+    result
 }
 
 /// Top-level MCP `instructions` advertised during `initialize` so AI Agent hosts
@@ -1038,7 +1114,27 @@ mod tests {
             MCP_LATEST_PROTOCOL_VERSION
         );
         assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
-        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2025-11-25")), "2025-11-25");
+        assert_eq!(
+            negotiate_protocol_version(Some("2026-07-28")),
+            "2026-07-28"
+        );
+        let modern = json!({
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+        });
+        assert!(is_modern_protocol(Some(&modern)));
+        let stamped = stamp_modern_result(json!({"tools": []}), true);
+        assert_eq!(stamped["resultType"], "complete");
+        let legacy = json!({"protocolVersion": "2024-11-05"});
+        assert!(!is_modern_protocol(Some(&legacy)));
+        assert!(stamp_modern_result(json!({"tools": []}), false)
+            .get("resultType")
+            .is_none());
+        let discovered = discover_result();
+        assert_eq!(discovered["resultType"], "complete");
+        assert_eq!(discovered["supportedVersions"][0], "2026-07-28");
+        assert_eq!(discovered["ttlMs"], 3_600_000);
+        assert_eq!(discovered["cacheScope"], "public");
         assert_eq!(
             negotiate_protocol_version(Some("1999-01-01")),
             MCP_LATEST_PROTOCOL_VERSION

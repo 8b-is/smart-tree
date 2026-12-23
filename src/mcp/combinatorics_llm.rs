@@ -4613,30 +4613,41 @@ pub async fn evaluate_jsonrpc_payload(
     }
 
     match method.as_str() {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": crate::mcp::negotiate_protocol_version(
-                    params
-                        .get("protocolVersion")
-                        .or_else(|| params.get("protocol_version"))
-                        .and_then(|v| v.as_str()),
-                ),
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "mcp-combinatorics-llm",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }
-        })),
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        })),
+        "initialize" | "server/discover" => {
+            let version = crate::mcp::requested_protocol_version(Some(&params));
+            let mut result = if method == "server/discover" {
+                crate::mcp::discover_result()
+            } else {
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "mcp-combinatorics-llm",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                })
+            };
+            result = crate::mcp::stamp_modern_result(result, version == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        },
+        "ping" => {
+            let result = crate::mcp::stamp_modern_result(
+                json!({}),
+                crate::mcp::requested_protocol_version(Some(&params))
+                    == crate::mcp::MCP_STATELESS_PROTOCOL_VERSION,
+            );
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        },
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
