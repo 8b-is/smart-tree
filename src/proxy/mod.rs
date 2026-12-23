@@ -16,6 +16,7 @@ pub mod claude;
 pub use claude as anthropic;
 pub mod google;
 pub mod grok;
+pub mod groq;
 pub mod memory;
 pub mod oauth;
 pub mod ollama;
@@ -177,6 +178,10 @@ impl Default for LlmProxy {
 
         if let Some(key) = reg.resolve_credential("zai") {
             proxy.add_provider(Box::new(zai::ZaiProvider::new(key)));
+        }
+
+        if let Some(key) = reg.resolve_credential("groq") {
+            proxy.add_provider(Box::new(groq::GroqProvider::new(key)));
         }
 
         proxy

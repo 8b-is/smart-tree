@@ -176,6 +176,7 @@ pub struct ApiKeys {
     pub google: Option<String>,
     pub openrouter: Option<String>,
     pub grok: Option<String>,
+    pub groq: Option<String>,
     /// Custom providers: name -> api_key
     //[serde(default)]
     pub custom: HashMap<String, String>,
@@ -756,6 +757,7 @@ impl StConfig {
             "google" | "gemini" => self.api_keys.google.clone(),
             "openrouter" => self.api_keys.openrouter.clone(),
             "grok" | "xai" => self.api_keys.grok.clone(),
+            "groq" => self.api_keys.groq.clone(),
             other => self.api_keys.custom.get(other).cloned(),
         };
 
@@ -767,6 +769,7 @@ impl StConfig {
                 "google" | "gemini" => "GOOGLE_API_KEY",
                 "openrouter" => "OPENROUTER_API_KEY",
                 "grok" | "xai" => "XAI_API_KEY",
+                "groq" => "GROQ_API_KEY",
                 _ => return None,
             };
             std::env::var(env_var).ok()
