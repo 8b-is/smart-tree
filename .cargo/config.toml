@@ -9,4 +9,13 @@ AR = "aarch64-linux-gnu-ar"
 
 # You can also add other targets if needed
 [target.armv7-unknown-linux-gnueabihf]
-linker = "arm-linux-gnueabihf-gcc" 
+linker = "arm-linux-gnueabihf-gcc"
+
+# This repo is pinned to nightly (rust-toolchain.toml). Repeat the M1 CPU
+# flag because a project rustflags list replaces the user one entirely.
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "target-cpu=apple-m1",
+    "-Z", "share-generics=y",
+    "-C", "split-debuginfo=unpacked",
+]
