@@ -936,7 +936,9 @@ impl Scanner {
                 .filter(|pattern| {
                     let bytes = pattern.as_bytes();
                     !bytes.is_empty()
-                        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'$'))
+                        && bytes.iter().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'$')
+                        })
                 })
                 .map(|pattern| (*pattern).to_string())
                 .collect()
@@ -2577,6 +2579,45 @@ mod tests {
             (receiver.into_iter().collect(), stats)
         } else {
             scanner.scan().unwrap()
+        }
+    }
+
+    #[test]
+    fn ignore_names_match_plain_default_patterns() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let scanner = Scanner::new(
+            temp.path(),
+            ScannerConfig {
+                max_depth: 1,
+                use_default_ignores: true,
+                respect_gitignore: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for pattern in DEFAULT_IGNORE_PATTERNS {
+            let bytes = pattern.as_bytes();
+            let plain = !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'$'));
+            let path = temp.path().join(pattern.trim_start_matches('/'));
+            if plain {
+                assert!(
+                    scanner.ignore_names.contains(*pattern),
+                    "plain pattern {pattern} missing from ignore_names"
+                );
+                assert!(
+                    scanner.should_ignore(&path).unwrap(),
+                    "plain name {pattern} should be ignored before the glob set"
+                );
+            } else {
+                assert!(
+                    !scanner.ignore_names.contains(*pattern),
+                    "glob {pattern} must stay out of the exact-name set"
+                );
+            }
         }
     }
 

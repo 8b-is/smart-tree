@@ -298,6 +298,7 @@ advanced_config() {
     echo -e "${BOLD}4${NC}) Configure security scanning"
     echo -e "${BOLD}5${NC}) Setup developer personas"
     echo -e "${BOLD}6${NC}) Configure wave frequency bands"
+    echo -e "${BOLD}7${NC}) ${BRAIN} Second-opinion LLM (OpenAI-compatible client)"
     echo -e "${BOLD}0${NC}) Back to main menu"
     echo
     read -p "Choice: " choice
@@ -327,11 +328,127 @@ advanced_config() {
             echo -e "  • .git → 0xFE"
             echo -e "\nEdit ~/.st_bumpers/tokenizer.rules to customize"
             ;;
+        7)
+            configure_ask_ai
+            return
+            ;;
         *)
             return
             ;;
     esac
 
+    echo -e "\nPress any key to continue..."
+    read -n 1 -s
+}
+
+# Prefer an installed `st`, else the local release build.
+st_bin() {
+    if command -v st &> /dev/null; then
+        command -v st
+    else
+        echo "./target/release/st"
+    fi
+}
+
+# Persist ST_ASK_AI_* for this shell and ~/.st_ask_ai.env.
+# Empty input keeps the current value. `st --ask-ai` reads the same vars
+# and calls llm_client::call_openai_compatible_with_model.
+configure_ask_ai() {
+    local env_file="${HOME}/.st_ask_ai.env"
+    if [[ -f "$env_file" ]]; then
+        # shellcheck disable=SC1090
+        source "$env_file"
+    fi
+
+    local cur_url="${ST_ASK_AI_URL:-http://127.0.0.1:11434/v1}"
+    local cur_model="${ST_ASK_AI_MODEL:-llama3.2}"
+    local cur_key="${ST_ASK_AI_KEY:-}"
+
+    show_header
+    echo -e "${BRAIN} ${BOLD}Second-opinion LLM${NC} ${BRAIN}\n"
+    echo -e "This is the OpenAI-compatible client in src/llm_client.rs."
+    echo -e "Ollama, LM Studio, and vLLM all speak it. The other model"
+    echo -e "sees only the prompt you type. Leave a line blank to keep it."
+    echo
+    echo -e "Current URL:   ${CYAN}${cur_url}${NC}"
+    echo -e "Current model: ${CYAN}${cur_model}${NC}"
+    if [[ -n "$cur_key" ]]; then
+        echo -e "Current key:   ${CYAN}set (${#cur_key} chars)${NC}"
+    else
+        echo -e "Current key:   ${CYAN}unset${NC}"
+    fi
+    echo
+
+    local new_url new_model new_key
+    read -r -p "Base URL [${cur_url}]: " new_url
+    read -r -p "Model [${cur_model}]: " new_model
+    read -r -s -p "API key (blank keeps current, '-' clears): " new_key
+    echo
+
+    ST_ASK_AI_URL="${new_url:-$cur_url}"
+    ST_ASK_AI_MODEL="${new_model:-$cur_model}"
+    if [[ "$new_key" == "-" ]]; then
+        ST_ASK_AI_KEY=""
+    elif [[ -n "$new_key" ]]; then
+        ST_ASK_AI_KEY="$new_key"
+    else
+        ST_ASK_AI_KEY="$cur_key"
+    fi
+    export ST_ASK_AI_URL ST_ASK_AI_MODEL ST_ASK_AI_KEY
+
+    umask 077
+    {
+        printf 'ST_ASK_AI_URL=%q\n' "$ST_ASK_AI_URL"
+        printf 'ST_ASK_AI_MODEL=%q\n' "$ST_ASK_AI_MODEL"
+        printf 'ST_ASK_AI_KEY=%q\n' "$ST_ASK_AI_KEY"
+    } > "$env_file"
+
+    echo -e "${GREEN}${CHECK}${NC} Saved to ${env_file} and this shell."
+    echo -e "Menu item 9 calls st --ask-ai, which uses llm_client."
+    echo -e "\nPress any key to continue..."
+    read -n 1 -s
+}
+
+# Load a previously saved upstream before the menu starts.
+if [[ -f "${HOME}/.st_ask_ai.env" ]]; then
+    # shellcheck disable=SC1090
+    source "${HOME}/.st_ask_ai.env"
+    export ST_ASK_AI_URL ST_ASK_AI_MODEL ST_ASK_AI_KEY
+fi
+
+# One second opinion. The other model sees only the typed prompt.
+ask_second_opinion() {
+    local env_file="${HOME}/.st_ask_ai.env"
+    if [[ -f "$env_file" ]]; then
+        # shellcheck disable=SC1090
+        source "$env_file"
+        export ST_ASK_AI_URL ST_ASK_AI_MODEL ST_ASK_AI_KEY
+    fi
+
+    show_header
+    echo -e "${BRAIN} ${BOLD}Second opinion${NC} ${BRAIN}\n"
+    echo -e "The other model sees only the prompt you type."
+    echo -e "Client: llm_client::call_openai_compatible_with_model"
+    echo -e "Upstream: ${CYAN}${ST_ASK_AI_URL:-http://127.0.0.1:11434/v1}${NC}"
+    echo -e "Model:    ${CYAN}${ST_ASK_AI_MODEL:-llama3.2}${NC}"
+    echo -e "Change these under Advanced Configuration, item 7."
+    echo
+    local ask_prompt
+    read -r -p "Prompt: " ask_prompt
+    if [[ -z "$ask_prompt" ]]; then
+        echo -e "${YELLOW}No prompt. Returning to menu.${NC}"
+        sleep 1
+        return
+    fi
+    echo
+    set +e
+    "$(st_bin)" --ask-ai "$ask_prompt"
+    local status=$?
+    set -e
+    if [[ $status -ne 0 ]]; then
+        echo -e "\n${RED}The LLM client returned ${status}.${NC}"
+        echo -e "Check that the upstream is running, then set URL/model/key in Advanced, item 7."
+    fi
     echo -e "\nPress any key to continue..."
     read -n 1 -s
 }
@@ -494,6 +611,7 @@ main_menu() {
         echo -e "  ${BOLD}6${NC}) ${BOOK} Show Quick Start Guide"
         echo -e "  ${BOLD}7${NC}) ${SPARKLES} Advanced Configuration"
         echo -e "  ${BOLD}8${NC}) ${WAVE} Test MEM8 Features"
+        echo -e "  ${BOLD}9${NC}) ${BRAIN} Second opinion (ask another model)"
         echo -e "  ${BOLD}0${NC}) Exit"
         echo
         echo -e "${PURPLE}Trisha says: 'Organization is the key to happiness!'${NC}"
@@ -569,6 +687,9 @@ main_menu() {
                 done
                 echo -e "\nPress any key to continue..."
                 read -n 1 -s
+                ;;
+            9)
+                ask_second_opinion
                 ;;
             0)
                 echo -e "\n${GREEN}${SPARKLES} Thanks for using Smart Tree!${NC}"

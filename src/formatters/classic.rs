@@ -612,7 +612,13 @@ impl ClassicFormatter {
         }
     }
 
-    fn format_node_into(&self, line: &mut String, node: &FileNode, is_last: &[bool], root_path: &Path) {
+    fn format_node_into(
+        &self,
+        line: &mut String,
+        node: &FileNode,
+        is_last: &[bool],
+        root_path: &Path,
+    ) {
         let prefix_end_empty = is_last.is_empty();
         for (i, &last) in is_last.iter().enumerate() {
             if i == is_last.len() - 1 {

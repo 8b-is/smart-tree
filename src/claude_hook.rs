@@ -1249,7 +1249,11 @@ fn collect_8a_scratchpad_hook_events(user_prompt: &str, advance_cursor: bool) ->
             .get("summons_aye")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let summon_tag = if summons { " 🤖 **[@Aye Summoned!]**" } else { "" };
+        let summon_tag = if summons {
+            " 🤖 **[@Aye Summoned!]**"
+        } else {
+            ""
+        };
         lines.push(format!(
             "- **[`8a.is/{}` · REV #{}]** `{}` — by {}{}",
             slug, rev, summary, badge, summon_tag

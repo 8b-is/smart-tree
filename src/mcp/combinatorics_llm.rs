@@ -4617,7 +4617,12 @@ pub async fn evaluate_jsonrpc_payload(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": crate::mcp::negotiate_protocol_version(
+                    params
+                        .get("protocolVersion")
+                        .or_else(|| params.get("protocol_version"))
+                        .and_then(|v| v.as_str()),
+                ),
                 "capabilities": {
                     "tools": { "listChanged": false }
                 },

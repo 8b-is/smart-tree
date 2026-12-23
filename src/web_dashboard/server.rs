@@ -768,3 +768,47 @@ mod security_tests {
         let _ = server.await;
     }
 }
+
+#[cfg(test)]
+mod favicon_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn favicon_is_the_embedded_ico() {
+        let state = Arc::new(tokio::sync::RwLock::new(DashboardState::new(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            InMemoryLogStore::new(),
+        )));
+        let app = build_dashboard_router(state, AllowedNetworks::new(vec![]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/favicon.ico"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/x-icon")
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), crate::web_dashboard::FAVICON_ICO);
+        assert_eq!(bytes.len(), 1150);
+        assert_eq!(&bytes[..4], &[0x00, 0x00, 0x01, 0x00]);
+
+        server.abort();
+    }
+}

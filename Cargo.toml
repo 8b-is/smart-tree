@@ -4,7 +4,7 @@ exclude = ["marqant"]  # Marqant is a git submodule with its own Cargo.toml
 
 [package]
 name = "smart-tree"
-version = "24.4.3"
+version = "24.4.4"
 edition = "2021"
 build = "build.rs"
 authors = ["8bit-wraith", "Claude", "Omni", "8b-is Team"]
@@ -181,9 +181,6 @@ crossterm = "0.27"
 
 # Local LLM support (burn - simplified from candle)
 burn-core = { package = "burn", version = "0.23.0-pre.1", optional = true, features = ["flex", "wgpu", "autodiff", "train"] }
-burn-import = { version = "0.22.0", optional = true }
-burn-ndarray = { package = "burn-flex", version = "0.23.0-pre.1", optional = true }
-tokenizers = { version = "0.21", optional = true }
 marqant = "1.1.8"
 
 # BUI (Blender UI) GUI framework - REQUIRES cmake to build C++ backend
@@ -200,7 +197,6 @@ google-gmail1 = { version = "7", optional = true }
 google-drive3 = { version = "7", optional = true }
 yup-oauth2 = { version = "12", optional = true }
 ring = "0.17"
-mail-parser = { version = "0.9", optional = true }
 hyper-rustls = { version = "0.27", optional = true, features = ["http1", "native-tokio"] }
 mime = { version = "0.3", optional = true }
 mime_guess = { version = "2.0", optional = true }
@@ -257,8 +253,8 @@ metal = ["mlx-ffi"]
 cuda = []
 mlx-ffi = []
 
-# Local LLM inference (burn - simplified from candle)
-burn = ["burn-core", "burn-import", "burn-ndarray", "tokenizers"]
+# Local LLM inference (burn). import/ndarray/tokenizers were declared and never called.
+burn = ["burn-core"]
 
 # Voice transcription/TTS via liquid-rust (requires models)
 # Note: Enable when liquid-rust dependency is uncommented above
@@ -267,7 +263,6 @@ voice = []
 # Google Drive + Gmail integration
 google = [
     "google-gmail1", "google-drive3", "yup-oauth2",
-    "mail-parser",
     "hyper-rustls", "mime", "mime_guess",
     "http-body-util",
 ]

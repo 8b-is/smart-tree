@@ -71,6 +71,7 @@ pub fn fmt_line(n: usize, hex: bool) -> String {
     }
 }
 
+pub mod ask_ai;
 pub mod assistant;
 pub mod cache;
 pub mod combinatorics_llm;
@@ -1027,6 +1028,24 @@ mod tests {
         assert_eq!(
             response, "",
             "Unknown notification should return empty response"
+        );
+    }
+
+    #[test]
+    fn negotiate_protocol_version_echoes_supported_and_falls_forward() {
+        assert_eq!(
+            negotiate_protocol_version(None),
+            MCP_LATEST_PROTOCOL_VERSION
+        );
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(
+            negotiate_protocol_version(Some("1999-01-01")),
+            MCP_LATEST_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            negotiate_protocol_version(Some("")),
+            MCP_LATEST_PROTOCOL_VERSION
         );
     }
 

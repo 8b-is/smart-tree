@@ -430,22 +430,98 @@ pub async fn mcp_sse_handler(
 }
 
 /// POST /mcp and POST /mcp/message - Streamable HTTP JSON-RPC (spec 2025-11-25).
+///
+/// A JSON array is a batch. Each member is answered on its own, and a batch
+/// that is only notifications returns 202 with an empty body.
 pub async fn mcp_message_handler(
     State(state): State<SharedMcpContext>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
-    let started = std::time::Instant::now();
-    let ctx = ensure_mcp_context(&state).await;
-
     if let Some(bad) = unsupported_protocol_header(&headers) {
         return bad;
     }
 
+    if let Value::Array(batch) = request {
+        return batch_response(state, batch).await;
+    }
+
+    match dispatch_jsonrpc(&state, request).await {
+        JsonRpcOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
+        JsonRpcOutcome::Reply { body, initialize } => jsonrpc_response(body, initialize),
+    }
+}
+
+async fn batch_response(state: SharedMcpContext, batch: Vec<Value>) -> Response {
+    if batch.is_empty() {
+        return jsonrpc_response(
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+            }),
+            None,
+        );
+    }
+
+    let mut replies = Vec::with_capacity(batch.len());
+    let mut initialize = None;
+    for item in batch {
+        match dispatch_jsonrpc(&state, item).await {
+            JsonRpcOutcome::Accepted => {}
+            JsonRpcOutcome::Reply {
+                body,
+                initialize: init,
+            } => {
+                if initialize.is_none() {
+                    initialize = init;
+                }
+                replies.push(body);
+            }
+        }
+    }
+
+    if replies.is_empty() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    jsonrpc_response(Value::Array(replies), initialize)
+}
+
+enum JsonRpcOutcome {
+    /// Notification, or a request with no id. Spec: 202, no body.
+    Accepted,
+    Reply {
+        body: Value,
+        initialize: Option<&'static str>,
+    },
+}
+
+async fn dispatch_jsonrpc(state: &SharedMcpContext, request: Value) -> JsonRpcOutcome {
+    if !request.is_object() {
+        return JsonRpcOutcome::Reply {
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            }),
+            initialize: None,
+        };
+    }
+
+    let started = std::time::Instant::now();
     let method = request["method"].as_str().unwrap_or("").to_string();
-    let id = request.get("id").cloned();
+    // JSON-RPC: missing id means notification. A present null id is a request
+    // and must be answered (with id: null), not swallowed as 202.
+    let has_id = request.get("id").is_some();
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
     let params = request.get("params").cloned();
-    let is_notification = id.is_none() || method.starts_with("notifications/");
+    let is_notification = !has_id || method.starts_with("notifications/");
+
+    if is_notification {
+        return JsonRpcOutcome::Accepted;
+    }
+
+    let ctx = ensure_mcp_context(state).await;
     let target = request["params"]["name"]
         .as_str()
         .unwrap_or(method.as_str())
@@ -470,10 +546,11 @@ pub async fn mcp_message_handler(
     });
     let negotiated = negotiate_protocol_version(requested_version);
 
-    let result = match method.as_str() {
-        "ping" => json!({}),
-        "notifications/initialized" | "notifications/cancelled" => json!({}),
-        "initialize" => json!({
+    // Tool payloads may contain an "error" field. That is a result, not a
+    // JSON-RPC error. Only CallOutcome::ProtocolError becomes "error".
+    let outcome = match method.as_str() {
+        "ping" => CallOutcome::Result(json!({})),
+        "initialize" => CallOutcome::Result(json!({
             "protocolVersion": negotiated,
             "instructions": crate::mcp::MCP_SERVER_INSTRUCTIONS,
             "serverInfo": {
@@ -489,76 +566,89 @@ pub async fn mcp_message_handler(
                 "prompts": { "listChanged": false },
                 "logging": {}
             }
-        }),
+        })),
         "tools/list" => {
             let tools = crate::mcp::tools_consolidated_enhanced::get_enhanced_consolidated_tools();
-            json!({ "tools": tools })
+            CallOutcome::Result(json!({ "tools": tools }))
         }
         "tools/call" => {
             let tool_name = request["params"]["name"].as_str().unwrap_or("");
             let arguments = request["params"].get("arguments").cloned();
             match crate::mcp::tools_consolidated_enhanced::dispatch_consolidated_tool(
-                tool_name,
-                arguments,
-                ctx,
+                tool_name, arguments, ctx,
             )
             .await
             {
-                Ok(result) => result,
-                Err(e) => json!({
+                Ok(result) => CallOutcome::Result(result),
+                Err(e) => CallOutcome::Result(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": e.to_string() }]
-                }),
+                })),
             }
         }
-        "resources/list" => json!({ "resources": [] }),
-        "prompts/list" => json!({ "prompts": [] }),
-        _ => json!({
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {}", method)
-            }
-        }),
+        "resources/list" => CallOutcome::Result(json!({ "resources": [] })),
+        "prompts/list" => CallOutcome::Result(json!({ "prompts": [] })),
+        "" => CallOutcome::ProtocolError {
+            code: -32600,
+            message: "Invalid Request".to_string(),
+        },
+        _ => CallOutcome::ProtocolError {
+            code: -32601,
+            message: format!("Method not found: {}", method),
+        },
+    };
+
+    let (body, is_err, preview_src) = match &outcome {
+        CallOutcome::Result(result) => {
+            let tool_failed = result
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                tool_failed,
+                result.clone(),
+            )
+        }
+        CallOutcome::ProtocolError { code, message } => {
+            let error = json!({"code": code, "message": message});
+            (
+                json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                true,
+                error,
+            )
+        }
     };
 
     let duration_us = started.elapsed().as_micros() as u64;
-    let is_err = result.get("error").is_some()
-        || result
-            .get("isError")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-    let res_preview = crate::service_debug::value_preview(&result);
-    if !method.starts_with("notifications/") {
-        crate::service_debug::record_event(
-            "mcp-http",
-            &method,
-            &target,
-            if is_err { 500 } else { 200 },
-            duration_us,
-            is_err,
-            custodian_alert,
-            &req_preview,
-            &res_preview,
-            "http-jsonrpc",
-        );
+    let res_preview = crate::service_debug::value_preview(&preview_src);
+    crate::service_debug::record_event(
+        "mcp-http",
+        &method,
+        &target,
+        if is_err { 500 } else { 200 },
+        duration_us,
+        is_err,
+        custodian_alert,
+        &req_preview,
+        &res_preview,
+        "http-jsonrpc",
+    );
+
+    JsonRpcOutcome::Reply {
+        body,
+        initialize: (method == "initialize").then_some(negotiated),
     }
+}
 
-    if is_notification {
-        return StatusCode::ACCEPTED.into_response();
-    }
+enum CallOutcome {
+    Result(Value),
+    ProtocolError { code: i64, message: String },
+}
 
-    let body = if let Some(error) = result.get("error") {
-        if result.get("protocolVersion").is_none() {
-            json!({"jsonrpc": "2.0", "id": id, "error": error})
-        } else {
-            json!({"jsonrpc": "2.0", "id": id, "result": result})
-        }
-    } else {
-        json!({"jsonrpc": "2.0", "id": id, "result": result})
-    };
-
+fn jsonrpc_response(body: Value, initialize: Option<&str>) -> Response {
     let mut response = (StatusCode::OK, Json(body)).into_response();
-    if method == "initialize" {
+    if let Some(negotiated) = initialize {
         if let Ok(session) = HeaderValue::from_str(&uuid::Uuid::new_v4().simple().to_string()) {
             response.headers_mut().insert("mcp-session-id", session);
         }
@@ -574,11 +664,25 @@ pub async fn mcp_message_handler(
     response
 }
 
+/// Reject a protocol header we do not speak.
+///
+/// Non-UTF-8 header bytes are invalid, same as an unknown version. A missing
+/// header is fine: older clients omit it.
 fn unsupported_protocol_header(headers: &HeaderMap) -> Option<Response> {
-    let value = headers.get("mcp-protocol-version")?.to_str().ok()?;
+    let raw = headers.get("mcp-protocol-version")?;
+    let value = match raw.to_str() {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(protocol_rejected("invalid utf-8"));
+        }
+    };
     if MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&value) {
         return None;
     }
+    Some(protocol_rejected(value))
+}
+
+fn protocol_rejected(requested: &str) -> Response {
     let body = json!({
         "jsonrpc": "2.0",
         "error": {
@@ -586,11 +690,11 @@ fn unsupported_protocol_header(headers: &HeaderMap) -> Option<Response> {
             "message": "Unsupported protocol version",
             "data": {
                 "supported": MCP_SUPPORTED_PROTOCOL_VERSIONS,
-                "requested": value
+                "requested": requested
             }
         }
     });
-    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 // =============================================================================
@@ -642,4 +746,164 @@ pub fn mcp_router(state: SharedMcpContext) -> Router {
         .route("/resources/list", get(mcp_resources_list))
         .route("/prompts/list", get(mcp_prompts_list))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, HeaderValue, Request},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn headers_with(value: HeaderValue) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-protocol-version", value);
+        headers
+    }
+
+    #[test]
+    fn protocol_header_rejects_unknown_and_non_utf8() {
+        assert!(unsupported_protocol_header(&HeaderMap::new()).is_none());
+        assert!(unsupported_protocol_header(&headers_with(
+            HeaderValue::from_static("2025-11-25",)
+        ))
+        .is_none());
+
+        let unknown =
+            unsupported_protocol_header(&headers_with(HeaderValue::from_static("1999-01-01")))
+                .expect("unknown version");
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+        let bad_bytes = HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap();
+        let invalid = unsupported_protocol_header(&headers_with(bad_bytes)).expect("non-utf8");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn notification_and_empty_batch_follow_jsonrpc() {
+        let state = create_mcp_context();
+        let app = mcp_router(state);
+
+        let missing_id = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(missing_id).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty(), "notification must have an empty body");
+
+        let null_id = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(null_id).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(body.get("result").is_some());
+        assert!(body.get("id").unwrap().is_null());
+
+        let empty = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(empty).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], -32600);
+
+        let notes_only = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(notes_only).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn tool_result_error_field_stays_a_result() {
+        let state = create_mcp_context();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "no_such_tool_for_error_shape",
+                "arguments": {}
+            }
+        });
+        match dispatch_jsonrpc(&state, request).await {
+            JsonRpcOutcome::Reply { body, .. } => {
+                assert!(
+                    body.get("result").is_some(),
+                    "tool failure is a JSON-RPC result, got {body}"
+                );
+                assert!(body.get("error").is_none());
+                let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+                assert!(text.contains("error") || body["result"]["isError"] == true);
+            }
+            JsonRpcOutcome::Accepted => panic!("tools/call with an id must be answered"),
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_and_caps_the_debug_preview() {
+        crate::service_debug::set_debug_capture_enabled(true);
+        let state = create_mcp_context();
+        let huge = "x".repeat(8_000);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": huge }
+            }
+        });
+        match dispatch_jsonrpc(&state, request).await {
+            JsonRpcOutcome::Reply { body, initialize } => {
+                assert_eq!(initialize, Some("2024-11-05"));
+                assert_eq!(body["result"]["protocolVersion"], "2024-11-05");
+                assert!(body["result"]["capabilities"]["logging"].is_object());
+            }
+            JsonRpcOutcome::Accepted => panic!("initialize must be answered"),
+        }
+
+        let snap =
+            crate::service_debug::get_debug_snapshot(&crate::service_debug::ServiceDebugQuery {
+                since_id: None,
+                channel: Some("mcp-http".to_string()),
+                only_issues: None,
+                search: Some("initialize".to_string()),
+                limit: Some(5),
+            });
+        let event = snap
+            .events
+            .iter()
+            .find(|ev| ev.method == "initialize")
+            .expect("initialize was recorded");
+        assert!(
+            event.request_preview.chars().count() < 4_000,
+            "preview was not capped: {} chars",
+            event.request_preview.chars().count()
+        );
+        assert!(event.request_preview.contains("truncated"));
+    }
 }
