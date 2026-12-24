@@ -1,0 +1,8 @@
+name: ctrl947
+on:
+  workflow_dispatch:
+jobs:
+  hi:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
