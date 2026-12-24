@@ -1083,9 +1083,12 @@ pub struct G8tCommand {
     /// Number of top results to display (or max routines to golf)
     #[arg(long)]
     pub top: Option<usize>,
-    /// Optional project directory or file path for capsule chain / submit
+    /// Optional project directory or file path for optimize / capsule chain / submit
     #[arg(long)]
     pub file: Option<String>,
+    /// Explicitly opt in to submitting pure-Rust candidates to g8t.is during `st g8t optimize` (default: false; fails closed without a permissive license)
+    #[arg(long)]
+    pub submit: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]

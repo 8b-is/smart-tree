@@ -3945,12 +3945,13 @@ pub fn handle_g8t_mcp_action(params: &Value) -> Result<Value> {
             }))
         }
         "optimize" | "audit" | "g8t.md" => {
-            let target_path = params
-                .get("path")
+            let raw_path = params
+                .get("file")
+                .or_else(|| params.get("path"))
                 .or_else(|| params.get("target"))
                 .or_else(|| params.get("project"))
-                .and_then(Value::as_str)
-                .unwrap_or(".");
+                .and_then(Value::as_str);
+            let target_path = resolve_g8t_optimize_target(raw_path, None);
             let partner = params
                 .get("partner")
                 .and_then(Value::as_str)
@@ -3958,14 +3959,14 @@ pub fn handle_g8t_mcp_action(params: &Value) -> Result<Value> {
             let auto_submit = params
                 .get("auto_submit")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(false);
             let max_submits = params
                 .get("max_submits")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(3);
             let report = optimize_project_with_g8t(
-                std::path::Path::new(target_path),
+                &target_path,
                 partner,
                 auto_submit,
                 max_submits,
@@ -4257,10 +4258,294 @@ fn extract_pure_rust_candidates_from_file(
         .collect()
 }
 
+/// Resolve the target directory for `st g8t optimize`, honoring `--file` before positional target and defaulting to `"."`.
+pub fn resolve_g8t_optimize_target(
+    target: Option<&str>,
+    file: Option<&str>,
+) -> std::path::PathBuf {
+    let chosen = file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| target.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(".");
+    std::path::PathBuf::from(chosen)
+}
+
+const MAX_LICENSE_SCAN_BYTES: usize = 65_536;
+
+fn has_ascii_word_token(haystack_upper: &str, needle_upper: &str) -> bool {
+    let bytes = haystack_upper.as_bytes();
+    let nbytes = needle_upper.as_bytes();
+    if nbytes.is_empty() || nbytes.len() > bytes.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + nbytes.len() <= bytes.len() {
+        if &bytes[i..i + nbytes.len()] == nbytes {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_idx = i + nbytes.len();
+            let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_forbidden_license_marker(text: &str) -> Option<&'static str> {
+    let upper = text.to_ascii_uppercase();
+    // Check specific copyleft / non-commercial families first for clear diagnostics.
+    if has_ascii_word_token(&upper, "AGPL")
+        || has_ascii_word_token(&upper, "AGPLV3")
+        || has_ascii_word_token(&upper, "AGPLV2")
+        || upper.contains("GNU AFFERO GENERAL PUBLIC LICENSE")
+    {
+        return Some("AGPL");
+    }
+    if has_ascii_word_token(&upper, "LGPL")
+        || has_ascii_word_token(&upper, "LGPLV3")
+        || has_ascii_word_token(&upper, "LGPLV2")
+        || upper.contains("GNU LESSER GENERAL PUBLIC LICENSE")
+        || upper.contains("GNU LIBRARY GENERAL PUBLIC LICENSE")
+    {
+        return Some("LGPL");
+    }
+    if has_ascii_word_token(&upper, "GPL")
+        || has_ascii_word_token(&upper, "GPLV3")
+        || has_ascii_word_token(&upper, "GPLV2")
+        || has_ascii_word_token(&upper, "GPLV1")
+        || upper.contains("GNU GENERAL PUBLIC LICENSE")
+    {
+        return Some("GPL");
+    }
+    if has_ascii_word_token(&upper, "MPL")
+        || has_ascii_word_token(&upper, "MPLV2")
+        || upper.contains("MOZILLA PUBLIC LICENSE")
+    {
+        return Some("MPL");
+    }
+    if has_ascii_word_token(&upper, "SSPL") || upper.contains("SERVER SIDE PUBLIC LICENSE") {
+        return Some("SSPL");
+    }
+    if upper.contains("CC-BY-NC")
+        || upper.contains("CC BY-NC")
+        || upper.contains("CC_BY_NC")
+        || upper.contains("ATTRIBUTION-NONCOMMERCIAL")
+        || upper.contains("ATTRIBUTION NONCOMMERCIAL")
+    {
+        return Some("CC-BY-NC");
+    }
+    None
+}
+
+fn detect_permissive_license_label(text: &str) -> Option<&'static str> {
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("APACHE-2.0")
+        || (upper.contains("APACHE LICENSE") && upper.contains("VERSION 2.0"))
+    {
+        return Some("Apache-2.0");
+    }
+    if has_ascii_word_token(&upper, "MIT") {
+        return Some("MIT");
+    }
+    if upper.contains("BSD-3-CLAUSE")
+        || upper.contains("BSD-2-CLAUSE")
+        || has_ascii_word_token(&upper, "0BSD")
+        || has_ascii_word_token(&upper, "BSD")
+        || upper.contains("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
+    {
+        return Some("BSD");
+    }
+    if has_ascii_word_token(&upper, "ISC") {
+        return Some("ISC");
+    }
+    if has_ascii_word_token(&upper, "ZLIB") {
+        return Some("Zlib");
+    }
+    if has_ascii_word_token(&upper, "UNLICENSE") {
+        return Some("Unlicense");
+    }
+    if upper.contains("CC0-1.0") || has_ascii_word_token(&upper, "CC0") {
+        return Some("CC0-1.0");
+    }
+    if upper.contains("BSL-1.0") || upper.contains("BOOST SOFTWARE LICENSE") {
+        return Some("BSL-1.0");
+    }
+    if has_ascii_word_token(&upper, "WTFPL") {
+        return Some("WTFPL");
+    }
+    None
+}
+
+fn read_capped_utf8_lossy(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_LICENSE_SCAN_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_cargo_toml_license_fields(cargo_toml: &str) -> (Vec<String>, Vec<String>) {
+    let mut licenses = Vec::new();
+    let mut license_files = Vec::new();
+    for raw_line in cargo_toml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key != "license" && key != "license-file" {
+            continue;
+        }
+        let val = rest.trim();
+        let extracted = if let Some(after) = val.strip_prefix('"') {
+            after.split('"').next()
+        } else if let Some(after) = val.strip_prefix('\'') {
+            after.split('\'').next()
+        } else {
+            None
+        };
+        if let Some(v) = extracted {
+            let v = v.trim();
+            if !v.is_empty() {
+                if key == "license" {
+                    licenses.push(v.to_string());
+                } else {
+                    license_files.push(v.to_string());
+                }
+            }
+        }
+    }
+    (licenses, license_files)
+}
+
+/// Fail-closed license gate required before any `st g8t optimize --submit` (or MCP `auto_submit: true`)
+/// upload to `g8t.is`. Refuses `GPL`, `AGPL`, `LGPL`, `MPL`, `SSPL`, `CC-BY-NC`, unknown licenses,
+/// or directories missing `LICENSE`/`LICENCE`/`COPYING` and `Cargo.toml` license metadata.
+pub fn check_project_license_for_g8t_submit(project_dir: &std::path::Path) -> Result<String> {
+    let canon_dir = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let scan_dir = if canon_dir.is_file() {
+        canon_dir
+            .parent()
+            .unwrap_or(canon_dir.as_path())
+            .to_path_buf()
+    } else {
+        canon_dir
+    };
+
+    let mut inspected: Vec<(String, String)> = Vec::new();
+    let mut candidate_files: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(&scan_dir) {
+        let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let upper = name.to_ascii_uppercase();
+            if upper.starts_with("LICENSE")
+                || upper.starts_with("LICENCE")
+                || upper.starts_with("COPYING")
+            {
+                candidate_files.push(path);
+            }
+        }
+    }
+
+    let cargo_toml_path = scan_dir.join("Cargo.toml");
+    if cargo_toml_path.is_file() {
+        if let Some(cargo_text) = read_capped_utf8_lossy(&cargo_toml_path) {
+            let (licenses, license_files) = parse_cargo_toml_license_fields(&cargo_text);
+            for lic in licenses {
+                inspected.push(("Cargo.toml:license".to_string(), lic));
+            }
+            for rel in license_files {
+                let rel_path = std::path::Path::new(&rel);
+                if rel_path.is_absolute()
+                    || rel_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "Refusing g8t.is --submit for `{}`: Cargo.toml license-file `{}` escapes project root",
+                        scan_dir.display(),
+                        rel
+                    );
+                }
+                let joined = scan_dir.join(rel_path);
+                if joined.is_file() && !candidate_files.contains(&joined) {
+                    candidate_files.push(joined);
+                }
+            }
+        }
+    }
+
+    for path in candidate_files {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("LICENSE")
+            .to_string();
+        if let Some(text) = read_capped_utf8_lossy(&path) {
+            inspected.push((label, text));
+        }
+    }
+
+    if inspected.is_empty() {
+        bail!(
+            "Refusing g8t.is --submit for `{}`: missing LICENSE/LICENCE/COPYING file and Cargo.toml license metadata (fail-closed)",
+            scan_dir.display()
+        );
+    }
+
+    for (source, text) in &inspected {
+        if let Some(marker) = find_forbidden_license_marker(text) {
+            bail!(
+                "Refusing g8t.is --submit for `{}`: forbidden copyleft/non-commercial license marker `{}` found in `{}`",
+                scan_dir.display(),
+                marker,
+                source
+            );
+        }
+    }
+
+    let mut allowed_labels: Vec<&'static str> = Vec::new();
+    for (_, text) in &inspected {
+        if let Some(label) = detect_permissive_license_label(text) {
+            if !allowed_labels.contains(&label) {
+                allowed_labels.push(label);
+            }
+        }
+    }
+
+    if allowed_labels.is_empty() {
+        bail!(
+            "Refusing g8t.is --submit for `{}`: no recognized permissive license (MIT/Apache-2.0/BSD/ISC/Zlib/Unlicense/CC0/BSL-1.0/WTFPL) found (fail-closed)",
+            scan_dir.display()
+        );
+    }
+
+    Ok(allowed_labels.join(" OR "))
+}
+
 /// Scan a project directory in parallel across CPU cores, identify optimization opportunities
 /// (float-to-rational `p/q`, `rayon` multi-threading, bulk I/O framing, and pure-Rust capsules),
-/// optionally submit new pure-Rust capsules to `g8t.is`, match against the `g8t.is` leaderboard,
-/// and write `<project_dir>/g8t.md`.
+/// optionally submit new pure-Rust capsules to `g8t.is` (only when `auto_submit` is explicitly
+/// `true` AND the fail-closed license gate allows the project), match against the `g8t.is`
+/// leaderboard, and write `<project_dir>/g8t.md`.
 pub fn optimize_project_with_g8t(
     project_dir: &std::path::Path,
     partner: &str,
@@ -4269,9 +4554,24 @@ pub fn optimize_project_with_g8t(
 ) -> Result<ProjectOptimizationReport> {
     use rayon::prelude::*;
 
-    let canon_dir = project_dir
+    let raw_canon_dir = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
+    let canon_dir = if raw_canon_dir.is_file() {
+        raw_canon_dir
+            .parent()
+            .unwrap_or(raw_canon_dir.as_path())
+            .to_path_buf()
+    } else {
+        raw_canon_dir
+    };
+
+    // Fail closed before any network call or benchmark if explicit submission was requested
+    // on a copyleft, non-commercial, unknown, or unlicensed repository.
+    if auto_submit {
+        let _verified_license = check_project_license_for_g8t_submit(&canon_dir)?;
+    }
+
     let project_name = canon_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -7178,6 +7478,176 @@ mod tests {
         let md = std::fs::read_to_string(dir.path().join("g8t.md")).unwrap();
         assert!(md.contains("fast_xor_mix"));
         assert!(md.contains("rayon-multi-threading"));
+        assert!(md.contains("| **Auto-Submitted to `g8t.is`** | `0` (`+0 FKN` earned) |"));
+    }
+
+    #[test]
+    fn g8t_optimize_cli_defaults_no_submit_and_honors_file_flag() {
+        use clap::Parser;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "st",
+            "g8t",
+            "optimize",
+            "--file",
+            "/tmp/some-target-dir",
+        ])
+        .unwrap();
+        let Some(crate::cli::Cmd::G8t(g8t_cmd)) = cli.cmd else {
+            panic!("expected Cmd::G8t");
+        };
+        assert!(!g8t_cmd.submit, "st g8t optimize must default submit=false");
+        assert_eq!(
+            resolve_g8t_optimize_target(g8t_cmd.target.as_deref(), g8t_cmd.file.as_deref()),
+            std::path::PathBuf::from("/tmp/some-target-dir")
+        );
+
+        let cli_sub = crate::cli::Cli::try_parse_from([
+            "st",
+            "g8t",
+            "optimize",
+            "--file",
+            "/tmp/some-target-dir",
+            "--submit",
+        ])
+        .unwrap();
+        let Some(crate::cli::Cmd::G8t(g8t_sub)) = cli_sub.cmd else {
+            panic!("expected Cmd::G8t");
+        };
+        assert!(g8t_sub.submit);
+        assert_eq!(
+            resolve_g8t_optimize_target(Some("/tmp/positional"), Some("/tmp/from-file")),
+            std::path::PathBuf::from("/tmp/from-file")
+        );
+        assert_eq!(
+            resolve_g8t_optimize_target(Some("/tmp/positional"), None),
+            std::path::PathBuf::from("/tmp/positional")
+        );
+        assert_eq!(
+            resolve_g8t_optimize_target(None, None),
+            std::path::PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn g8t_submit_license_gate_fails_closed_on_copyleft_and_missing_license() {
+        // 1. Missing LICENSE / LICENCE / Cargo.toml license metadata -> refuse
+        let empty = tempfile::tempdir().unwrap();
+        let err = check_project_license_for_g8t_submit(empty.path()).unwrap_err();
+        assert!(err.to_string().contains("missing LICENSE/LICENCE/COPYING"));
+        assert!(
+            optimize_project_with_g8t(empty.path(), "Hue + Gemini (0+1)", true, 1).is_err(),
+            "--submit on unlicensed dir must fail closed before network"
+        );
+
+        // 2. Copyleft and CC-BY-NC markers (including AGPL beyond byte 800) -> refuse
+        let padding = "comment line padding for header scan.\n".repeat(40);
+        let refused_cases = [
+            (
+                "LICENSE",
+                format!("{padding}\nGNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3\n"),
+                "AGPL",
+            ),
+            ("LICENSE", "GNU GENERAL PUBLIC LICENSE\nVersion 3\n".into(), "GPL"),
+            (
+                "COPYING.LESSER",
+                "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n".into(),
+                "LGPL",
+            ),
+            ("LICENSE", "Mozilla Public License Version 2.0\n".into(), "MPL"),
+            ("LICENSE", "Server Side Public License (SSPL-1.0)\n".into(), "SSPL"),
+            (
+                "LICENSE.md",
+                "Licensed under CC-BY-NC-4.0 Attribution-NonCommercial\n".into(),
+                "CC-BY-NC",
+            ),
+            ("LICENSE", "Proprietary. All rights reserved.\n".into(), "no recognized permissive"),
+        ];
+        for (fname, content, expected) in refused_cases {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(fname), content).unwrap();
+            let err = check_project_license_for_g8t_submit(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(expected),
+                "expected `{expected}` in refusal error for {fname}, got: {err}"
+            );
+            assert!(optimize_project_with_g8t(dir.path(), "Hue + Gemini (0+1)", true, 1).is_err());
+        }
+
+        // 3. Conflicting Cargo.toml MIT + AGPL LICENSE -> refuse
+        let conflict = tempfile::tempdir().unwrap();
+        std::fs::write(
+            conflict.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+        std::fs::write(conflict.path().join("LICENSE"), "AGPL-3.0-or-later\n").unwrap();
+        assert!(check_project_license_for_g8t_submit(conflict.path())
+            .unwrap_err()
+            .to_string()
+            .contains("AGPL"));
+
+        // 4. Dual Cargo.toml license containing GPL -> refuse
+        let dual_gpl = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dual_gpl.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nlicense = \"MIT OR GPL-3.0\"\n",
+        )
+        .unwrap();
+        assert!(check_project_license_for_g8t_submit(dual_gpl.path())
+            .unwrap_err()
+            .to_string()
+            .contains("GPL"));
+
+        // 5. Permissive British spelling LICENCE (MIT) and MIT OR Apache-2.0 -> allow
+        let mit_uk = tempfile::tempdir().unwrap();
+        std::fs::write(mit_uk.path().join("LICENCE"), "MIT License\nPermission is hereby granted\n").unwrap();
+        assert!(check_project_license_for_g8t_submit(mit_uk.path()).is_ok());
+
+        let dual_ok = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dual_ok.path().join("Cargo.toml"),
+            "[package]\nname = \"ok\"\nlicense = \"MIT OR Apache-2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dual_ok.path().join("LICENSE-MIT"), "MIT License\n").unwrap();
+        std::fs::write(dual_ok.path().join("LICENSE-APACHE"), "Apache License\nVersion 2.0\n").unwrap();
+        assert!(check_project_license_for_g8t_submit(dual_ok.path()).is_ok());
+
+        let bsd = tempfile::tempdir().unwrap();
+        std::fs::write(bsd.path().join("COPYING"), "BSD-2-Clause License\n").unwrap();
+        assert!(check_project_license_for_g8t_submit(bsd.path()).is_ok());
+    }
+
+    #[test]
+    fn mcp_g8t_optimize_defaults_to_no_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn mix_u64(x: u64) -> u64 { x.rotate_left(7) ^ 0x55AA }\n",
+        )
+        .unwrap();
+        // No LICENSE file in dir: if MCP defaulted auto_submit=true, this would fail closed!
+        std::env::set_var("ST_G8T_OFFLINE", "1");
+        let resp = handle_g8t_mcp_action(&json!({
+            "action": "optimize",
+            "file": dir.path().display().to_string(),
+        }))
+        .unwrap();
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("auto-submitted: 0"));
+        assert!(dir.path().join("g8t.md").is_file());
+        // Explicitly requesting auto_submit=true without a license must fail closed.
+        assert!(handle_g8t_mcp_action(&json!({
+            "action": "optimize",
+            "file": dir.path().display().to_string(),
+            "auto_submit": true,
+        }))
+        .is_err());
     }
 
     #[test]

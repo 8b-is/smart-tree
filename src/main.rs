@@ -196,12 +196,16 @@ async fn main() -> Result<()> {
                 );
             }
             "optimize" | "audit" | "g8t.md" => {
-                let target_dir = g8t_cmd.target.as_deref().unwrap_or(".");
+                let target_dir = st::g8t_integration::resolve_g8t_optimize_target(
+                    g8t_cmd.target.as_deref(),
+                    g8t_cmd.file.as_deref(),
+                );
+                let auto_submit = g8t_cmd.submit;
                 let max_submits = g8t_cmd.top.or(cli.g8t_top).unwrap_or(3);
                 let report = st::g8t_integration::optimize_project_with_g8t(
-                    std::path::Path::new(target_dir),
+                    &target_dir,
                     &g8t_cmd.partner,
-                    true,
+                    auto_submit,
                     max_submits,
                 )?;
                 println!(
@@ -215,7 +219,7 @@ async fn main() -> Result<()> {
                 );
                 println!("  • Optimization findings: {}", report.findings.len());
                 println!(
-                    "  • Pure-Rust candidates:  {} (auto-submitted: {}, earned: +{} FKN)",
+                    "  • Pure-Rust candidates:  {} (Auto-Submitted to g8t.is: {}, earned: +{} FKN)",
                     report.candidate_capsules_found,
                     report.submitted_capsules.len(),
                     report.total_fokens_earned_fkn

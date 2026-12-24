@@ -740,6 +740,11 @@ fn repo_wave(repo: &SalientRepo, level: SalienceLevel) -> Wave {
     Wave::new(freq, valence, arousal)
 }
 
+/// `st remember` must remain strictly read-only toward `g8t.is` and never auto-submit capsules.
+pub(crate) const fn remember_g8t_auto_submit() -> bool {
+    false
+}
+
 /// Ingest a collection (or single repository) into a durable native MEM8 store (`mem8_out`).
 /// If `review_jsonl` is `Some` (or auto-discovered for `standardgalactic`), it attaches
 /// research review decisions as extra `"research-review"` thoughts.
@@ -942,13 +947,14 @@ pub fn ingest_with_options(
     store.put_batch_with_wave_buffered(&batch_to_persist)?;
 
     if run_g8t_auto_opt && !g8t_candidates.is_empty() {
-        let auto_submit = is_single_repo;
+        // `st remember` is strictly read-only toward g8t.is and must never auto-submit.
+        let auto_submit = remember_g8t_auto_submit();
         for path in g8t_candidates {
             let _ = crate::g8t_integration::optimize_project_with_g8t(
                 &path,
                 "Hue + Gemini (0+1)",
                 auto_submit,
-                2,
+                0,
             );
         }
     }
@@ -2169,5 +2175,10 @@ mod tests {
             .thoughts
             .iter()
             .any(|t| t.text.contains("TRANSITIVE QUARANTINE ACTIVE")));
+    }
+
+    #[test]
+    fn remember_never_auto_submits_to_g8t() {
+        assert!(!remember_g8t_auto_submit());
     }
 }
