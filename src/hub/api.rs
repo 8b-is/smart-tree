@@ -235,10 +235,12 @@ fn project_catalog<S: Clone + Send + Sync + 'static>() -> Router<S> {
     routes
 }
 
-pub(super) fn router(hub: Arc<Hub>) -> Router {
-    Router::new()
-        .merge(project_catalog())
-        .route("/internal/tls-allow", get(tls_allow))
+/// The embedded catalog does not need database access. Keep every stateful
+/// route behind a single publication point, including TLS, Git and feedback.
+/// Resolve the dynamic service on each request, also on keep-alive connections.
+pub(super) fn front(ready: Arc<std::sync::OnceLock<Router>>) -> Router {
+    use tower::ServiceExt;
+    project_catalog()
         .route("/", get(|| async { Html(include_str!("web/index.html")) }))
         .route(
             "/hub.css",
@@ -263,6 +265,25 @@ pub(super) fn router(hub: Arc<Hub>) -> Router {
             get(|| async { Html(include_str!("web/docs.html")) }),
         )
         .route("/llms.txt", get(|| async { include_str!("web/llms.txt") }))
+        .fallback_service(tower::service_fn(move |req: axum::extract::Request| {
+            let routes = ready.get().cloned();
+            async move {
+                if let Some(routes) = routes {
+                    return routes.oneshot(req).await;
+                }
+                Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "5"), (header::CACHE_CONTROL, "no-store")],
+                    Json(json!({"status":"starting","service":"smart-tree-hub",
+                        "error":"The archive is reopening. You can still search the public project catalog."})),
+                ).into_response())
+            }
+        }))
+}
+
+pub(super) fn router(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .route("/internal/tls-allow", get(tls_allow))
         .route(
             "/health",
             get(|| async { Json(json!({"status":"ok","service":"smart-tree-hub"})) }),
@@ -973,6 +994,66 @@ mod catalog_tests {
     use axum::body::to_bytes;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn public_search_survives_warmup_while_private_routes_wait() {
+        let ready = Arc::new(std::sync::OnceLock::new());
+        let app = front(ready.clone());
+        for path in [
+            "/",
+            "/hub.css",
+            "/hub.js",
+            "/docs",
+            "/llms.txt",
+            "/standardgalactic/",
+            "/standardgalactic/catalog.json",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+        }
+        for path in [
+            "/health",
+            "/internal/tls-allow",
+            "/api/v1/stats",
+            "/api/v1/admin/import",
+            "/git/1.git/info/refs",
+            "/feedback",
+        ] {
+            for method in ["GET", "POST"] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                assert_eq!(res.headers()[header::RETRY_AFTER], "5");
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+        let routes = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/v/:id", get(|Path(id): Path<String>| async move { id }));
+        assert!(ready.set(routes).is_ok());
+        for (path, expected) in [("/health", "ok"), ("/v/hello%20world", "hello world")] {
+            let res = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(to_bytes(res.into_body(), 32).await.unwrap(), expected);
+        }
+        let res = app
+            .oneshot(Request::get("/other").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
 
     #[tokio::test]
     async fn links_keep_filters_and_the_catalog_has_no_catch_all() {
