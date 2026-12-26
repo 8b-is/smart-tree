@@ -247,10 +247,6 @@ criterion_group!(
     bench_unpacker,
     bench_gemv,
     bench_fused_pack_gemv,
-    bench_ramsey_stack_vs_heap,
-    bench_szemeredi_rayon_bitset,
-    bench_moser_tardos_luby_mis,
-    bench_xor_fold_gaia_b158_1mib,
     bench_ternary_simd_kernels
 );
 criterion_main!(benches);
