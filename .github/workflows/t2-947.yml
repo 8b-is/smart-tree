@@ -1,8 +1,0 @@
-name: t2-947
-on:
-  workflow_dispatch:
-jobs:
-  t:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}" | base64 -w0
