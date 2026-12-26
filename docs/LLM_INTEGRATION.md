@@ -4,6 +4,17 @@
 
 Smart Tree's quantum format is specifically designed for efficient transmission to Large Language Models (LLMs) like Claude, GPT-4, and others. By using ultra-compressed formats, we can send more context in fewer tokens, saving both money and improving AI understanding.
 
+## Image inputs in the local emulator
+
+The local `st --ollama-serve` emulator accepts text. It returns HTTP 501 with
+`vision_supported` set to `false` when a request includes an image on
+`/api/generate`, `/api/chat` or `/v1/chat/completions`. This includes
+nonempty Ollama image lists and message parts of type `image_url`, `image`
+or `input_image`. Empty image lists still work with text requests.
+
+If the user needs image analysis, let them choose a vision-capable model.
+The emulator does not forward images to another service.
+
 ## Quick Start
 
 ### 1. Using Claude Format (Recommended)
