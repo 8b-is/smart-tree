@@ -50,19 +50,28 @@ button,a,summary,select,input {-webkit-tap-highlight-color:transparent}
 .sky {position:absolute; width:36%; max-height:100%; top:50%; right:1.5%; transform:translateY(-50%); color:var(--sky); pointer-events:none}
 .hero-content {position:relative; width:63%; max-width:668px}
 .eyebrow {font-size:12px; color:var(--accent); font-weight:750; letter-spacing:.155em; text-transform:uppercase; margin-bottom:6px}
+.credit {margin-top:8px; max-width:70ch; font-size:14px; line-height:1.45; text-wrap:pretty; color:var(--muted)}
+.credit strong {color:var(--heading)}
 h1 {color:var(--heading); font-size:clamp(38px,3.8vw,50px); line-height:1.12; letter-spacing:-.052em; font-weight:710}
-.intro {color:var(--muted); margin:7px 0 21px; font-size:16px; line-height:1.4}
-#finder {position:relative}
-.search-field {width:100%; min-height:56px; padding-inline:17px 10px; gap:11px; background:var(--paper); border:1px solid var(--outline); border-radius:13px; box-shadow:0 3px 7px #033a2b08}
+#finder {position:relative; display:flex; gap:12px 14px; flex-wrap:wrap; align-items:center}
+.intro {width:100%; color:var(--ink); margin-top:12px; font-size:16px; line-height:1.4; cursor:text}
+.search-row {display:flex; width:100%; gap:9px}
+#finder > .search-field {flex-basis:100%}
+.search-row .primary {min-width:100px; padding-inline:19px; font-size:16px}
+.search-field {flex:1; min-width:0; min-height:56px; padding-inline:17px 10px; gap:11px; background:var(--paper); border:2px solid var(--accent); border-radius:13px; box-shadow:0 3px 7px #033a2b08}
 .search-field:focus-within {border-color:var(--focus); box-shadow:0 0 0 3px color-mix(in srgb,var(--focus) 22%,transparent)}
-.search-field > .icon {width:23px; height:23px; color:var(--accent)}
+.search-field > .icon {pointer-events:none; width:23px; height:23px; color:var(--accent)}
 #query {flex:1; padding:0; height:50px; width:100%; font-size:16px; outline:0}
 input::placeholder {color:var(--muted); opacity:.94}
 kbd {font:500 14px/24px ui-monospace,monospace; text-align:center; background:var(--hover); color:var(--sub); border:1px solid var(--border); height:26px; width:24px; margin-right:4px; border-radius:6px}
-.filters {margin-top:12px; flex-wrap:wrap; gap:9px}
+.shortcuts {display:flex; flex-wrap:wrap; gap:12px; align-items:center; max-width:100%}
+#example,#clear {min-height:44px; padding:6px 3px; gap:4px; text-decoration:underline; text-underline-offset:.2em}
+#example .icon {width:15px; height:15px}
+#clear {color:var(--ink); min-width:44px}
+.filters {flex-wrap:wrap; gap:9px; max-width:100%}
 .chip,.copy,.primary,.text-button,.sort {min-height:40px; padding:8px 13px; gap:8px; font-weight:600; font-size:14px; line-height:1.4}
 .chip,.copy,.sort {border:1px solid var(--border); background:var(--paper); border-radius:10px}
-.filters .chip {background:color-mix(in srgb,var(--paper) 74%,transparent); border-color:color-mix(in srgb,var(--outline) 64%,transparent); max-width:46%}
+.filters .chip {background:color-mix(in srgb,var(--paper) 74%,transparent); border-color:color-mix(in srgb,var(--outline) 64%,transparent); max-width:min(220px,100%)}
 .chip span {overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
 .chip .icon:first-child {color:var(--accent)}
 .chip .icon:last-child,.sort .icon:last-child {height:16px; width:16px}
@@ -74,6 +83,7 @@ kbd {font:500 14px/24px ui-monospace,monospace; text-align:center; background:va
 #picker {scroll-margin-block:12px; position:absolute; z-index:2; left:0; top:calc(100% + 8px); width:min(340px,100%); padding:8px 12px 12px; background:var(--paper); border:1px solid var(--border); border-radius:16px; box-shadow:var(--shadow)}
 #picker[data-type=topic] {left:min(145px, max(0px, 100% - 340px))}
 .picker-head {justify-content:space-between; font-size:14px; font-weight:650; padding-left:5px}
+#pickNote {padding:0 5px 5px; color:var(--muted); font-size:13px; line-height:1.4}
 #pickQuery,#shareURL,#page {border:1px solid var(--outline); color:var(--ink); background:var(--paper); padding:9px; font-size:16px}
 #pickQuery {width:100%; margin:5px 0 8px}
 #choices {max-height:min(262px,34vh); max-height:min(262px,34dvh); overflow-y:auto; padding:4px; overscroll-behavior:contain}
@@ -90,8 +100,19 @@ kbd {font:500 14px/24px ui-monospace,monospace; text-align:center; background:va
 #share {margin:0 0 16px}
 #shareURL {width:100%; margin-top:6px}
 .tools {gap:10px; justify-content:space-between; margin:30px 0 15px}
+#coverage {font-size:14px; line-height:1.4; margin:0 0 12px; color:var(--muted)}
+#listing {scroll-margin-top:15px}
 h2 {font-size:23px; line-height:1.3; font-weight:680; letter-spacing:-.03em; scroll-margin-top:18px}
 .actions {gap:10px}
+.tally,.fork-filter {display:flex; align-items:center; gap:16px}
+.tally h2 {order:-1}
+.fork-filter {min-height:44px; gap:7px; cursor:pointer; font-size:14px; font-weight:600; white-space:nowrap; color:var(--muted)}
+.fork-filter input {margin:0; width:18px; height:18px; accent-color:var(--accent); cursor:pointer}
+.fork-filter:has(:checked),.fork-filter:hover {color:var(--accent)}
+.no-push-times .columns > :nth-child(4),.no-push-times .updated {display:none}
+@media(min-width:761px) {
+  .no-push-times .grid {grid-template-columns:minmax(0,1fr) 135px 94px 21px}
+}
 .copy {color:var(--accent)}
 .sort {position:relative; padding:0}
 .sort select {appearance:none; width:100%; padding:9px 29px 9px 38px}
@@ -131,6 +152,9 @@ i[data-color=green] {background:#78a23f}
 .stars .icon {stroke:var(--star); width:16px; height:16px}
 .updated,.disclosure {color:var(--muted)}
 details[open] .disclosure,#prev .icon {transform:rotate(180deg)}
+#rows .match > a {width:fit-content; min-height:46px; font-size:15px; margin:0 22px 17px; text-align:center; overflow-wrap:anywhere}
+#rows .match:first-child .name {font-size:20px}
+#rows .match:not(:first-child) > a {background:var(--paper); color:var(--accent); border:1px solid var(--accent)}
 .more {justify-content:space-between; flex-wrap:wrap; gap:12px 20px; margin:0 22px; padding:14px 0 20px; border-top:1px solid var(--border)}
 .metadata {min-width:0; flex:1 1 380px}
 .license {font-size:14px; color:var(--muted); overflow-wrap:anywhere}
@@ -142,7 +166,11 @@ details[open] .disclosure,#prev .icon {transform:rotate(180deg)}
 .primary:hover {text-decoration:underline}
 #message {text-align:center; padding:34px 20px; background:var(--paper); border:1px solid var(--border); border-radius:16px}
 #message p {color:var(--muted); max-width:480px; margin-inline:auto}
-#message .primary {margin:18px auto 0}
+#message .primary {margin:18px auto 0; min-height:44px}
+#message:has(#suggestion:not([hidden])) {padding:19px 14px 8px}
+#message #suggestion {width:fit-content; max-width:100%; margin:0 auto; font-size:16px; overflow-wrap:anywhere}
+#message p:not(:empty) + #suggestion {margin-top:12px}
+#suggestion:not([hidden]) + #recover {margin-top:5px; color:var(--accent); background:transparent; text-decoration:underline; text-underline-offset:.2em}
 #pages {justify-content:space-between; gap:8px; margin-block:20px}
 #jump {gap:8px; color:var(--muted); font-size:14px}
 #page {width:76px; text-align:center; appearance:textfield; font-variant-numeric:tabular-nums}
@@ -166,7 +194,7 @@ footer a:hover {text-decoration:underline}
   .site-label {display:none}
   .hero {border-radius:19px; padding:23px 21px}
   .hero-content {width:100%; max-width:none}
-  .intro {font-size:15px; margin:5px 0 17px; max-width:74%}
+  .intro {font-size:15px; margin-top:8px}
   .sky {width:24%; max-height:110px; top:9px; right:12px; transform:none}
   h1 {font-size:35px}
   .tools {margin:22px 0 12px}
@@ -179,27 +207,42 @@ footer a:hover {text-decoration:underline}
   details[open] .description {display:block}
   .disclosure {grid-column:4; grid-row:1; align-self:start; margin-top:3px}
   .lang,.stars,.updated {grid-row:2}
+  .updated .sr:has(+ time) {position:static; width:auto; height:auto; margin:0; overflow:visible; clip-path:none}
   .more {align-items:start}
   kbd {display:none}
 }
 @media(max-width:610px) {
-  .tools {align-items:stretch; flex-direction:column}
+  .tools {align-items:stretch; flex-direction:column; margin-block:10px; gap:4px}
+  .tools.single {align-items:center; flex-direction:row; flex-wrap:wrap; gap:6px}
+  .tally {flex:1; justify-content:space-between; gap:6px; flex-wrap:wrap}
+  .tools.single .tally {justify-content:start; gap:10px}
+  .fork-filter {font-size:13px; gap:6px}
+  #finder {gap:9px}
+  .shortcuts {width:100%; gap:10px}
+  #filterToggle {margin-left:auto}
+  .filters {width:100%}
+  .search-row {gap:7px}
+  .search-row .primary {min-width:80px; padding-inline:12px; font-size:15px}
+  #rows .match > a {width:auto; margin:0 14px 15px}
+  .match summary {padding-block:13px}
+  #theme {width:44px; height:44px}
   .actions {justify-content:space-between}
   .sort select {padding:10px 27px 10px 35px}
   .checked {font-size:12px; gap:5px; line-height:1.35}
   .checked time {display:block}
   .checked .icon {display:none}
-  .intro {max-width:none; margin-top:9px}
+  .intro {margin-top:8px}
   .sky {width:23%; top:12px; right:10px; max-height:70px}
   h1 {font-size:clamp(26px,6vw,33px)}
   .eyebrow {font-size:11px}
+  .credit {font-size:13px; margin-top:4px; line-height:1.36}
   h2 {font-size:21px}
   .chip,.copy,.sort,.text-button {font-size:14px; gap:6px; min-height:44px}
   .chip,.copy {padding-inline:10px}
   .filters {gap:8px}
   .filters .chip {max-width:calc(50% - 4px); flex:1; justify-content:space-between}
   .chip span {margin-right:auto}
-  .filters .text-button {flex-basis:100%; justify-content:center; min-height:34px}
+  .filters .text-button {flex-basis:100%; justify-content:center; min-height:44px}
   .search-field {padding-inline:11px 6px; gap:8px; min-height:50px}
   #query {height:46px}
   #pages .chip {padding-inline:10px}
@@ -214,11 +257,12 @@ footer a:hover {text-decoration:underline}
   .top {min-height:64px; gap:9px}
   .brand {font-size:22px; gap:6px}
   .brand svg {width:32px; height:32px}
-  .hero {padding:18px 14px 14px}
+  .hero {padding:15px 14px 11px}
+  #message {padding:20px 14px}
   .intro {font-size:14px}
   .sky {right:6px; width:24%; top:14px}
   .search-field>.icon {width:19px; height:19px}
-  .filters .chip,.copy,.sort {font-size:13px}
+  .filters .chip,.copy,.sort,#filterToggle {font-size:13px}
   .filters .chip {padding-inline:8px; gap:5px}
   .filters .chip>.icon:first-child {width:16px}
   .grid:not(.columns) {padding-inline:14px; column-gap:10px; grid-template-columns:minmax(0,1fr) max-content max-content}
@@ -236,6 +280,9 @@ footer a:hover {text-decoration:underline}
 }
 @media(max-width:350px) {
   .top {gap:6px}
+  .tools.single h2 {font-size:18px}
+  .tools.single .tally {gap:6px}
+  .fork-filter {font-size:12px; gap:4px}
   .filters .chip>.icon:first-child {display:none}
   .sort .icon:first-child {display:none}
   .sort select {padding-left:9px}
