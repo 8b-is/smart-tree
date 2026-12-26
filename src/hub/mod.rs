@@ -59,7 +59,7 @@ pub(super) struct Hub {
     reads: Arc<tokio::sync::Semaphore>,
     git_reads: Arc<tokio::sync::Semaphore>,
     limits: Mutex<api::RateLimits>,
-    stopping: std::sync::atomic::AtomicBool,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     latest_release: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
 }
 
@@ -95,27 +95,14 @@ pub async fn run(config: HubConfig) -> Result<()> {
         );
     }
     std::fs::create_dir_all(&config.archive_dir)?;
-    let store = storage::Store::open(&config.state_dir)?;
-    let hub = Arc::new(Hub {
-        config: config.clone(),
-        store: Mutex::new(store),
-        admin_hash: storage::hash_token(token.trim()),
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?,
-        reads: Arc::new(tokio::sync::Semaphore::new(8)),
-        git_reads: Arc::new(tokio::sync::Semaphore::new(4)),
-        limits: Mutex::new(api::RateLimits::default()),
-        stopping: std::sync::atomic::AtomicBool::new(false),
-        latest_release: tokio::sync::Mutex::new(None),
-    });
-    let worker = tokio::spawn(indexing::worker(hub.clone()));
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    tracing::info!(address = %config.bind, "Smart Tree hub listening");
-    let shutdown_hub = hub.clone();
-    axum::serve(
+    let ready = Arc::new(std::sync::OnceLock::new());
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = stopping.clone();
+    let app = api::front(ready.clone());
+    let server = axum::serve(
         listener,
-        api::router(hub).into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         #[cfg(unix)]
@@ -132,11 +119,42 @@ pub async fn run(config: HubConfig) -> Result<()> {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
-        shutdown_hub
-            .stopping
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    })
-    .await?;
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    // Opening the journals and rebuilding authorized vectors can take minutes.
+    // Poll the listener while a blocking worker owns the entire recovery step.
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    let started = std::time::Instant::now();
+    let state = config.state_dir.clone();
+    let load = tokio::task::spawn_blocking(move || storage::Store::open(&state));
+    let store = tokio::select! {
+        result = load => result.context("Hub recovery task failed")??,
+        result = &mut server => return Ok(result?),
+    };
+    if stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(server.await?);
+    }
+    let hub = Arc::new(Hub {
+        config: config.clone(),
+        store: Mutex::new(store),
+        admin_hash: storage::hash_token(token.trim()),
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        reads: Arc::new(tokio::sync::Semaphore::new(8)),
+        git_reads: Arc::new(tokio::sync::Semaphore::new(4)),
+        limits: Mutex::new(api::RateLimits::default()),
+        stopping,
+        latest_release: tokio::sync::Mutex::new(None),
+    });
+    let worker = tokio::spawn(indexing::worker(hub.clone()));
+    ensure!(
+        ready.set(api::router(hub)).is_ok(),
+        "Hub already initialized"
+    );
+    tracing::info!(address = %config.bind, load_ms = started.elapsed().as_millis(), "Smart Tree hub ready");
+    let result = server.await;
     worker.abort();
-    Ok(())
+    Ok(result?)
 }

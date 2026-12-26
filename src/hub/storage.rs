@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub(super) fn hash_token(token: &str) -> String {
@@ -120,7 +120,6 @@ impl Store {
         }
         // Opening the journals first also holds an exclusive process lock.
         let passages = RecordStore::open(&directory.join("passages.t8"))?;
-        let mut memories = RecordStore::open_memory(&directory.join("recall.m8"))?;
         let feedback = RecordStore::open(&directory.join("feedback.t8"))?;
         let db = Connection::open(directory.join("catalog.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -149,8 +148,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS feedback (
                id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, created_at TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS tls_names (domain TEXT PRIMARY KEY, requested_at INTEGER NOT NULL);
-             UPDATE repositories SET status='queued', message='Resuming interrupted indexing' WHERE status='indexing';"
+             CREATE TABLE IF NOT EXISTS tls_names (domain TEXT PRIMARY KEY, requested_at INTEGER NOT NULL);"
         )?;
         #[cfg(unix)]
         {
@@ -160,21 +158,40 @@ impl Store {
                 std::fs::Permissions::from_mode(0o600),
             )?;
         }
+        // Consent and the published generation are authoritative for all vectors.
+        let allowed = {
+            let mut statement = db.prepare(
+                "SELECT c.id FROM chunks c JOIN repositories r ON r.id=c.repo_id
+                 WHERE r.recall=1 AND r.approved=1 AND c.generation=r.generation",
+            )?;
+            let ids = statement.query_map([], |row| row.get::<_, i64>(0))?;
+            ids.collect::<rusqlite::Result<HashSet<_>>>()?
+        };
         let mut vectors = HashMap::new();
-        for key in memories.keys_with_prefix("chunk/") {
-            if let Some(memory) = memories.get::<Option<SemanticMemory>>(&key)?.flatten() {
-                // The catalogue is the authority for consent and published generations.
-                let allowed: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chunks c JOIN repositories r ON r.id=c.repo_id
-                     WHERE c.id=? AND r.recall=1 AND r.approved=1 AND c.generation=r.generation)",
-                    [memory.chunk_id],
-                    |row| row.get(0),
-                )?;
-                if allowed {
-                    vectors.insert(memory.chunk_id, memory);
+        let memories = RecordStore::open_memory_visiting(
+            &directory.join("recall.m8"),
+            "chunk/",
+            |suffix, value: Option<SemanticMemory>| {
+                let id = suffix.parse::<i64>().context("Invalid recall chunk key")?;
+                ensure!(
+                    id > 0 && suffix == id.to_string(),
+                    "Invalid recall chunk key"
+                );
+                if let Some(memory) = value {
+                    ensure!(memory.chunk_id == id, "Recall chunk ID mismatch");
+                    if allowed.contains(&id) {
+                        vectors.insert(id, memory);
+                    }
+                } else {
+                    vectors.remove(&id);
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
+        db.execute(
+            "UPDATE repositories SET status='queued', message='Resuming interrupted indexing' WHERE status='indexing'",
+            [],
+        )?;
         Ok(Self {
             db,
             passages,
@@ -450,4 +467,68 @@ pub(super) fn validate_feedback(value: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recall_replay {
+    use super::*;
+
+    fn vector(chunk_id: i64, sample: f32) -> Option<SemanticMemory> {
+        Some(SemanticMemory {
+            chunk_id,
+            model: "test".into(),
+            vector: vec![sample],
+        })
+    }
+
+    #[test]
+    fn only_current_consented_replacements_survive_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = Store::open(temp.path())?;
+        store.db.execute_batch(
+            "INSERT INTO repositories(id,collection,name,source_url,owner_hash,public,recall,approved,status,generation,updated_at)
+             VALUES ('private','','','','',0,1,1,'ready','now',''),
+                    ('revoked','','','','',1,0,1,'ready','now',''),
+                    ('pending','','','','',1,1,0,'pending_approval','now','');
+             INSERT INTO chunks(id,repo_id,generation)
+             VALUES (1,'private','now'),(2,'private','old'),(3,'revoked','now'),
+                    (4,'pending','now'),(5,'private','now');"
+        )?;
+        for id in 1..=6 {
+            store
+                .memories
+                .put(&format!("chunk/{id}"), &vector(id, 1.0))?;
+        }
+        store.memories.put("chunk/1", &vector(1, 2.0))?;
+        store.memories.forget::<SemanticMemory>("chunk/5")?;
+        drop(store);
+
+        let mut store = Store::open(temp.path())?;
+        assert_eq!(store.vectors.len(), 1);
+        assert_eq!(store.vectors[&1].vector, [2.0]);
+        store.change_consent("private", false, false)?;
+        drop(store);
+        assert!(Store::open(temp.path())?.vectors.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_chunk_replay_cannot_succeed_by_filtering_or_replacing() -> Result<()> {
+        for malformed in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let mut store = Store::open(temp.path())?;
+            if malformed {
+                store.memories.put("chunk/1", &99u8)?;
+            } else {
+                store.memories.put("chunk/1", &vector(2, 1.0))?;
+            }
+            store.memories.put("chunk/1", &vector(1, 1.0))?;
+            drop(store);
+            let path = temp.path().join("recall.m8");
+            let before = std::fs::read(&path)?;
+            assert!(Store::open(temp.path()).is_err());
+            assert_eq!(before, std::fs::read(path)?);
+        }
+        Ok(())
+    }
 }
