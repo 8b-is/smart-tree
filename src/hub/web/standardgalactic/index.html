@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <title>standardgalactic project catalog · 8s.is</title>
+  <meta name="description" content="Find public GitHub projects from standardgalactic by name, description, language or topic.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect x='0' y='0' width='40' height='40' rx='12' fill='%2304564f'/%3E%3Cg fill='none' stroke='%23a6ffda' stroke-width='4' transform='rotate(30 20 20)'%3E%3Ccircle cx='20' cy='13' r='7'/%3E%3Ccircle cx='20' cy='27' r='7'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script src="catalog.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#results">Skip to results</a>
+<svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12m0-12L6 18"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+  <symbol id="language" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-13-4 16"/></symbol>
+  <symbol id="tag" viewBox="0 0 24 24"><path d="M3 4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z"/><circle cx="8" cy="8" r="1.3"/></symbol>
+  <symbol id="link" viewBox="0 0 24 24"><path d="m10 14 4-4m-3-4 2-2a5 5 0 0 1 7 7l-3 3m-4 4-2 2a5 5 0 0 1-7-7l3-3"/></symbol>
+  <symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3 6.4 7 .9-5 5 1.2 7L12 18l-6.2 3.3 1.2-7-5-5 7-.9Z"/></symbol>
+  <symbol id="external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7L9 15m1-11H4v16h16v-6"/></symbol>
+  <symbol id="sort" viewBox="0 0 24 24"><path d="M7 20V4L3 8m4-4 4 4m6-4v16l4-4m-4 4-4-4"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+</svg>
+<header class="top wrap">
+  <a class="brand" href="./" aria-label="8s.is project catalog home">
+    <svg width="37" height="37" viewBox="0 0 40 40" aria-hidden="true">
+      <rect width="40" height="40" rx="12" class="logo-base"/>
+      <g fill="none" stroke-width="4" transform="rotate(30 20 20)"><circle cx="20" cy="13" r="7" stroke="#e8fff7"/><circle cx="20" cy="27" r="7" stroke="#70edbc"/></g>
+    </svg>8s.is
+  </a>
+  <span class="site-label">Project catalog</span>
+  <span class="checked" hidden><svg class="icon" aria-hidden="true"><use href="#clock"/></svg><span>Checked <time id="checked"></time></span></span>
+  <button class="icon-button" id="theme" type="button" aria-label="Switch color theme">
+    <svg class="icon" aria-hidden="true"><use href="#moon"/></svg>
+  </button>
+</header>
+<main class="wrap">
+  <section class="hero" aria-labelledby="heading">
+    <svg class="sky" viewBox="0 0 380 266" fill="none" aria-hidden="true" focusable="false">
+      <defs>
+        <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="1" fill="currentColor" opacity=".24"/></pattern>
+        <radialGradient id="planet" cx="37%" cy="28%" r="80%"><stop stop-color="#f0fff2"/><stop offset=".28" stop-color="#95f0c1"/><stop offset=".68" stop-color="#29ad96"/><stop offset="1" stop-color="#096762"/></radialGradient>
+        <clipPath id="sphere"><circle cx="196" cy="133" r="81"/></clipPath>
+        <path id="spark" d="M0-9C1-2 2-1 9 0 2 1 1 2 0 9-1 2-2 1-9 0-2-1-1-2 0-9Z" fill="currentColor"/>
+      </defs>
+      <rect width="380" height="266" fill="url(#grid)"/>
+      <circle cx="196" cy="133" r="111" stroke="currentColor" opacity=".22" stroke-dasharray="2 6"/>
+      <g transform="rotate(-22 196 133)" stroke="currentColor">
+        <ellipse cx="196" cy="133" rx="165" ry="51" opacity=".72"/>
+        <ellipse cx="196" cy="133" rx="177" ry="58" opacity=".3"/>
+      </g>
+      <circle cx="196" cy="133" r="81" fill="url(#planet)"/>
+      <g clip-path="url(#sphere)" stroke="#005b52" stroke-width="1.1" opacity=".47">
+        <g transform="rotate(-22 196 133)">
+          <ellipse cx="196" cy="133" rx="68" ry="84"/>
+          <ellipse cx="196" cy="133" rx="46" ry="84"/>
+          <ellipse cx="196" cy="133" rx="22" ry="84"/>
+          <path d="M196 43v180M105 111q91 73 182 0M105 94q91 66 182 0M105 77q91 61 182 0M105 62q91 54 182 0M105 49q91 48 182 0M105 37q91 48 182 0M105 130q91 71 182 0M105 150q91 68 182 0M105 170q91 62 182 0M105 188q91 55 182 0"/>
+        </g>
+      </g>
+      <g transform="rotate(-22 196 133)" stroke-linecap="round">
+        <path d="M31 133a165 51 0 0 0 330 0" stroke="currentColor" stroke-width="2"/>
+        <path d="M117 178q79 12 158 0" stroke="#caffed" stroke-width="2"/>
+        <path d="M19 133a177 58 0 0 0 354 0" stroke="currentColor" opacity=".48"/>
+        <circle cx="322" cy="166" r="6" fill="currentColor"/><circle cx="322" cy="166" r="10" stroke="currentColor" opacity=".4"/>
+        <circle cx="76" cy="98" r="3" fill="currentColor"/>
+      </g>
+      <use href="#spark" x="78" y="78"/><use href="#spark" x="298" y="199"/><use href="#spark" x="289" y="35"/>
+      <g fill="currentColor"><circle cx="302" cy="192" r="2"/><circle cx="105" cy="60" r="2"/><circle cx="196" cy="22" r="3"/><circle cx="325" cy="205" r="2"/><circle cx="68" cy="228" r="3"/></g>
+    </svg>
+    <div class="hero-content">
+      <p class="eyebrow">standardgalactic</p>
+      <h1 id="heading">Find a project</h1>
+      <p class="intro" id="intro">Explore public repositories on GitHub.</p>
+      <form id="finder" role="search" aria-label="Find a project">
+        <button type="submit" hidden>Show results</button>
+        <div class="search-field">
+          <svg class="icon" aria-hidden="true"><use href="#search"/></svg>
+          <label for="query" class="sr">Search by name, description, language or topic</label>
+          <input id="query" type="search" autocomplete="off" spellcheck="false" maxlength="240" placeholder="Search names, descriptions and topics" dir="auto" enterkeyhint="search" aria-keyshortcuts="/" disabled>
+          <kbd aria-hidden="true">/</kbd>
+          <button id="clear" class="icon-button" aria-label="Clear search text" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+        </div>
+        <div class="filters">
+          <button class="chip" type="button" id="lang" aria-controls="picker" aria-expanded="false" disabled>
+            <svg class="icon" aria-hidden="true"><use href="#language"/></svg><span>Language</span><svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+          </button>
+          <button class="chip" type="button" id="topic" aria-controls="picker" aria-expanded="false" disabled>
+            <svg class="icon" aria-hidden="true"><use href="#tag"/></svg><span>Topic</span><svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+          </button>
+          <button id="reset" class="text-button" type="button" hidden>Reset all</button>
+        </div>
+        <section id="picker" aria-labelledby="pickLabel" hidden>
+          <div class="picker-head">
+            <label for="pickQuery" id="pickLabel">Choose a filter</label>
+            <button class="icon-button" aria-label="Close filter" id="closePicker" type="button"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+          </div>
+          <input type="search" id="pickQuery" autocomplete="off" spellcheck="false" maxlength="128" dir="auto">
+          <div id="choices"></div>
+          <div id="pickPages">
+            <button type="button" id="pickPrev" class="icon-button" aria-label="Previous choices" hidden><svg class="icon" aria-hidden="true"><use href="#next"/></svg></button>
+            <p id="pickHint" role="status"></p>
+            <button type="button" id="pickNext" class="icon-button" aria-label="Next choices" hidden><svg class="icon" aria-hidden="true"><use href="#next"/></svg></button>
+          </div>
+        </section>
+      </form>
+    </div>
+  </section>
+
+  <div id="notice" role="status" hidden></div>
+  <noscript><p class="notice">Turn on JavaScript to load and search this catalog.</p></noscript>
+  <section aria-labelledby="results" id="listing" aria-busy="true">
+    <div class="tools">
+      <h2 id="results" tabindex="-1">Loading projects…</h2>
+      <div class="actions" hidden>
+        <label class="sort">
+          <svg class="icon" aria-hidden="true"><use href="#sort"/></svg>
+          <span class="sr">Sort results by</span>
+          <select id="order">
+            <option value="best">Best match</option>
+            <option value="stars">Most stars</option>
+            <option value="recent">Last updated</option>
+            <option value="name">Name A–Z</option>
+          </select>
+          <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+        </label>
+        <button class="copy" id="copy" type="button"><svg class="icon" aria-hidden="true"><use href="#link"/></svg>Copy link</button>
+      </div>
+    </div>
+    <div id="share" hidden><label for="shareURL">Select and copy this link</label><input type="text" id="shareURL" readonly></div>
+    <p class="sr" id="announcer" role="status" aria-atomic="true"></p>
+    <div id="message" hidden>
+      <p></p>
+      <button id="recover" class="primary" type="button"></button>
+    </div>
+    <div id="table" hidden>
+      <div class="columns grid" aria-hidden="true"><span>Project</span><span>Language</span><span>Stars</span><span>Updated</span><span></span></div>
+      <ul id="rows"></ul>
+    </div>
+    <nav aria-label="Result pages" id="pages" hidden>
+      <button type="button" id="prev" class="chip" aria-label="Previous page"><svg class="icon" aria-hidden="true"><use href="#next"/></svg>Previous</button>
+      <form id="jump"><label for="page">Page</label><input id="page" type="number" inputmode="numeric" min="1" step="1" required><span id="pageTotal"></span><button type="submit" class="text-button" aria-label="Go to page">Go</button></form>
+      <button type="button" id="nextPage" class="chip" aria-label="Next page">Next<svg class="icon" aria-hidden="true"><use href="#next"/></svg></button>
+    </nav>
+  </section>
+</main>
+<footer class="wrap">
+  <span>8s.is · standardgalactic</span>
+  <a href="#heading">Back to search ↑</a>
+</footer>
+<template id="project">
+  <li>
+    <details>
+      <summary class="grid">
+        <span class="project-info"><span class="line"><bdi class="name"></bdi><span class="badge" hidden></span></span><span class="description" dir="auto"></span></span>
+        <span class="lang"><span class="sr">Language </span><i></i><bdi></bdi></span>
+        <span class="stars"><svg class="icon" aria-hidden="true"><use href="#star"/></svg><span></span><span class="sr"> stars</span></span>
+        <span class="updated"><span class="sr">Last updated </span><time></time></span>
+        <svg class="icon disclosure" aria-hidden="true"><use href="#down"/></svg>
+      </summary>
+      <div class="more">
+        <div class="metadata"><p class="license"></p><div class="topics"></div></div>
+        <a rel="noopener noreferrer" target="_blank" class="primary">View on GitHub<svg class="icon" aria-hidden="true"><use href="#external"/></svg><span class="sr"> (opens in a new tab)</span></a>
+      </div>
+    </details>
+  </li>
+</template>
+</body>
+</html>

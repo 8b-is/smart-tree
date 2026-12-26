@@ -159,8 +159,85 @@ fn rate_limit(
     }
 }
 
+// A local metadata snapshot. These files never enter the Git archive or recall index.
+fn project_catalog<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    let mut routes = Router::new().route(
+        "/standardgalactic",
+        get(|uri: axum::http::Uri| async move {
+            // Preserve filters and page numbers on shared links.
+            let mut location = String::from("/standardgalactic/");
+            if let Some(query) = uri.query() {
+                location.push('?');
+                location.push_str(query);
+            }
+            (
+                StatusCode::PERMANENT_REDIRECT,
+                [
+                    (header::LOCATION, location),
+                    (header::CACHE_CONTROL, "no-store".into()),
+                ],
+            )
+        }),
+    );
+    for (path, mime, content) in [
+        (
+            "/standardgalactic/",
+            "text/html; charset=utf-8",
+            include_str!("web/standardgalactic/index.html"),
+        ),
+        (
+            "/standardgalactic/catalog.js",
+            "text/javascript; charset=utf-8",
+            include_str!("web/standardgalactic/catalog.js"),
+        ),
+        (
+            "/standardgalactic/styles.css",
+            "text/css; charset=utf-8",
+            include_str!("web/standardgalactic/styles.css"),
+        ),
+        (
+            "/standardgalactic/catalog.json",
+            "application/json",
+            include_str!("web/standardgalactic/catalog.json"),
+        ),
+    ] {
+        // The names stay fixed across releases. Hash once per asset at startup.
+        // A weak validator works for both the original and proxy-compressed bytes.
+        use sha2::{Digest, Sha256};
+        let tag = format!("W/\"{:x}\"", Sha256::digest(content.as_bytes()));
+        routes = routes.route(
+            path,
+            get(move |headers: HeaderMap| {
+                let tag = tag.clone();
+                async move {
+                    let fresh = headers
+                        .get_all(header::IF_NONE_MATCH)
+                        .iter()
+                        .filter_map(|field| field.to_str().ok())
+                        .flat_map(|field| field.split(','))
+                        .map(str::trim)
+                        .any(|v| v == "*" || v == tag || Some(v) == tag.strip_prefix("W/"));
+                    let meta = [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "public, no-cache"),
+                        (header::ETAG, tag.as_str()),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ];
+                    if fresh {
+                        (StatusCode::NOT_MODIFIED, meta).into_response()
+                    } else {
+                        (meta, content).into_response()
+                    }
+                }
+            }),
+        );
+    }
+    routes
+}
+
 pub(super) fn router(hub: Arc<Hub>) -> Router {
     Router::new()
+        .merge(project_catalog())
         .route("/internal/tls-allow", get(tls_allow))
         .route("/", get(|| async { Html(include_str!("web/index.html")) }))
         .route(
@@ -888,4 +965,89 @@ async fn serve_git(
         .body(Body::from_stream(stream))
         .context("Build Git response")
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn links_keep_filters_and_the_catalog_has_no_catch_all() {
+        let app = project_catalog::<()>();
+        for suffix in ["", "?q=graph%20theory&lang=Rust&page=2"] {
+            let request = Request::get(format!("/standardgalactic{suffix}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/standardgalactic/{suffix}")
+            );
+        }
+        for path in [
+            "/standardgalactic/index.html",
+            "/standardgalactic/missing.js",
+            "/api/v1/stats",
+            "/",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let response = app
+            .oneshot(
+                Request::post("/standardgalactic/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn catalog_assets_revalidate_and_the_snapshot_matches_the_reader() {
+        let app = project_catalog::<()>();
+        for (name, mime) in [
+            ("", "text/html"),
+            ("catalog.js", "text/javascript"),
+            ("styles.css", "text/css"),
+            ("catalog.json", "application/json"),
+        ] {
+            let path = format!("/standardgalactic/{name}");
+            let request = Request::get(&path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with(mime));
+            let tag = response.headers()[header::ETAG].clone();
+            let bytes = to_bytes(response.into_body(), 32 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(!bytes.is_empty());
+            if name == "catalog.json" {
+                let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(snapshot["owner"], "standardgalactic");
+                assert_eq!(snapshot["version"], 1);
+                assert!(!snapshot["repositories"].as_array().unwrap().is_empty());
+            }
+            let request = Request::get(&path)
+                .header(header::IF_NONE_MATCH, &tag)
+                .body(Body::empty())
+                .unwrap();
+            let unchanged = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(unchanged.headers()[header::ETAG], tag);
+            assert!(to_bytes(unchanged.into_body(), 0).await.unwrap().is_empty());
+        }
+    }
 }
