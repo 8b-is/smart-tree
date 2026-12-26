@@ -87,6 +87,33 @@ impl RecordStore {
     }
 
     fn open_format(path: &Path, native: bool, recover_tail: bool) -> Result<Self> {
+        Self::open_visiting(path, native, recover_tail, |_| Ok(()))
+    }
+
+    /// Visit matching values, including replacements and tombstones, in journal
+    /// order while retaining the writer lock. Publish results only on success.
+    pub(crate) fn open_memory_visiting<T: DeserializeOwned>(
+        path: &Path,
+        prefix: &str,
+        mut visit: impl FnMut(&str, T) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_visiting(path, true, true, |record| {
+            if let Some(key) = record.key.strip_prefix(prefix) {
+                let value = codec()
+                    .deserialize(&record.value)
+                    .context("Invalid stored record payload")?;
+                visit(key, value)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn open_visiting(
+        path: &Path,
+        native: bool,
+        recover_tail: bool,
+        visit: impl FnMut(&Record) -> Result<()>,
+    ) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -131,7 +158,7 @@ impl RecordStore {
             poisoned: false,
             native,
         };
-        store.replay(recover_tail)?;
+        store.replay(recover_tail, visit)?;
         Ok(store)
     }
 
@@ -551,98 +578,96 @@ impl RecordStore {
         Ok(parsed)
     }
 
-    fn replay(&mut self, recover_tail: bool) -> Result<()> {
+    fn replay(
+        &mut self,
+        recover_tail: bool,
+        mut visit: impl FnMut(&Record) -> Result<()>,
+    ) -> Result<()> {
+        // Bound temporary work independently of journal length. A single
+        // crossing frame can exceed this budget, subject to MAX_RECORD.
+        const BATCH: usize = 4 * 1024 * 1024;
         let file_length = self.file.metadata()?.len();
-        if self.length >= file_length {
+        ensure!(file_length >= self.length, "Journal shortened during open");
+        if file_length == self.length {
             return Ok(());
         }
-        let unread_len = (file_length - self.length) as usize;
-        self.file.seek(SeekFrom::Start(self.length))?;
-        let mut buf = vec![0u8; unread_len];
-        self.file.read_exact(&mut buf)?;
-
-        let minimum = if self.native {
+        let native = self.native;
+        let minimum = if native {
             native_block::PAIR_SIZE
         } else {
             FRAME_HEADER
         };
+        let mut cursor = self.length;
+        self.file.seek(SeekFrom::Start(cursor))?;
+        let mut input = std::io::BufReader::with_capacity(1024 * 1024, &mut self.file);
+        let mut buf = Vec::new();
+        let mut spans = Vec::new();
 
-        let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-        let mut cursor = 0usize;
-        let base_offset = self.length;
-
-        while cursor < unread_len {
-            if unread_len - cursor < minimum {
-                break; // Interrupted final header.
+        while file_length - cursor >= minimum as u64 {
+            buf.clear();
+            spans.clear();
+            let mut raw = 0;
+            while file_length - cursor >= minimum as u64
+                && buf.len() < BATCH
+                && raw < BATCH
+                && spans.len() < 1024
+            {
+                let start = buf.len();
+                buf.resize(start + minimum, 0);
+                input.read_exact(&mut buf[start..])?;
+                let (compressed, raw_length) = if native {
+                    let pair = buf[start..].try_into()?;
+                    let (_, _, payload) = native_block::decode_pair(pair)?;
+                    ensure!(
+                        payload.starts_with(NATIVE_APPLICATION),
+                        "Unsupported MEM8 application payload"
+                    );
+                    read_header(&mut &payload[4..])?
+                } else {
+                    read_header(&mut &buf[start..])?
+                };
+                let length = if native {
+                    (4 + FRAME_HEADER + compressed as usize).div_ceil(native_block::PAYLOAD_SIZE)
+                        * native_block::PAIR_SIZE
+                } else {
+                    FRAME_HEADER + compressed as usize
+                };
+                if length as u64 > file_length - cursor {
+                    cursor = file_length; // Interrupted final payload.
+                    break;
+                }
+                buf.resize(start + length, 0);
+                input.read_exact(&mut buf[start + minimum..])?;
+                spans.push((cursor, start, length));
+                cursor += length as u64;
+                raw += raw_length as usize;
             }
-            let length = if self.native {
-                let pair: &[u8; native_block::PAIR_SIZE] = buf
-                    [cursor..cursor + native_block::PAIR_SIZE]
-                    .try_into()
-                    .unwrap();
-                let (_, _, payload) = native_block::decode_pair(pair)?;
-                ensure!(
-                    payload.starts_with(NATIVE_APPLICATION),
-                    "Unsupported MEM8 application payload"
-                );
-                let (compressed, _) = read_header(&mut &payload[4..])?;
-                let bytes = 4 + FRAME_HEADER + compressed as usize;
-                (bytes.div_ceil(native_block::PAYLOAD_SIZE) * native_block::PAIR_SIZE) as u64
-            } else {
-                let (compressed, _) = read_header(&mut &buf[cursor..cursor + FRAME_HEADER])?;
-                FRAME_HEADER as u64 + u64::from(compressed)
+
+            let decode = |&(offset, start, len): &(u64, usize, usize)| -> Result<_> {
+                let (record, _) =
+                    decode_record_from_slice(&buf[start..start + len], offset, native)?;
+                Ok((
+                    record,
+                    Location {
+                        offset,
+                        length: len as u64,
+                    },
+                ))
             };
-            if length > (unread_len - cursor) as u64 {
-                break; // Interrupted final payload.
+            let decoded: Result<Vec<_>> = if spans.len() >= 8 {
+                spans.par_iter().map(decode).collect()
+            } else {
+                spans.iter().map(decode).collect()
+            };
+            for (record, location) in decoded? {
+                visit(&record)?;
+                if let Some(old) = self.index.insert(record.key, location) {
+                    self.live_bytes -= old.length;
+                }
+                self.live_bytes += location.length;
+                self.length += location.length;
             }
-            let rec_len = length as usize;
-            let rec_offset = base_offset + cursor as u64;
-            spans.push((rec_offset, cursor, rec_len));
-            cursor += rec_len;
         }
-
-        let native = self.native;
-        let decoded: Result<Vec<(String, Location)>> = if spans.len() >= 8 {
-            spans
-                .par_iter()
-                .map(|&(offset, start, len)| {
-                    let (record, _) =
-                        decode_record_from_slice(&buf[start..start + len], offset, native)?;
-                    Ok((
-                        record.key,
-                        Location {
-                            offset,
-                            length: len as u64,
-                        },
-                    ))
-                })
-                .collect()
-        } else {
-            spans
-                .iter()
-                .map(|&(offset, start, len)| {
-                    let (record, _) =
-                        decode_record_from_slice(&buf[start..start + len], offset, native)?;
-                    Ok((
-                        record.key,
-                        Location {
-                            offset,
-                            length: len as u64,
-                        },
-                    ))
-                })
-                .collect()
-        };
-        let decoded = decoded?;
-
-        for (key, location) in decoded {
-            if let Some(old) = self.index.insert(key, location) {
-                self.live_bytes -= old.length;
-            }
-            self.live_bytes += location.length;
-            self.length += location.length;
-        }
-
         if self.length != file_length {
             ensure!(
                 recover_tail,

@@ -763,10 +763,54 @@ async fn handle_show(
     }))
 }
 
+fn payload_has_images(payload: &Value) -> bool {
+    if payload
+        .get("images")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return true;
+    }
+    if let Some(msgs) = payload.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            if m.get("images")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+            if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                for p in parts {
+                    let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if matches!(kind, "image_url" | "image" | "input_image") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn vision_unsupported_response() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": "This text-only service cannot read images. Use a vision-capable model or send text only.",
+            "engine": "smart-tree-sovereign-context",
+            "vision_supported": false,
+            "float_count": 0
+        })),
+    )
+}
+
 async fn handle_generate(
     State(state): State<Arc<OllamaEmulatorState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if payload_has_images(&payload) {
+        return vision_unsupported_response().into_response();
+    }
     let t0 = Instant::now();
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     state.generate_requests.fetch_add(1, Ordering::Relaxed);
@@ -807,12 +851,16 @@ async fn handle_generate(
         "st_context": ctx,
         "float_count": 0
     }))
+    .into_response()
 }
 
 async fn handle_chat(
     State(state): State<Arc<OllamaEmulatorState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if payload_has_images(&payload) {
+        return vision_unsupported_response().into_response();
+    }
     let t0 = Instant::now();
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     state.chat_requests.fetch_add(1, Ordering::Relaxed);
@@ -870,6 +918,7 @@ async fn handle_chat(
         "st_context": ctx,
         "float_count": 0
     }))
+    .into_response()
 }
 
 async fn handle_embed(
@@ -937,6 +986,9 @@ async fn handle_v1_chat_completions(
     State(state): State<Arc<OllamaEmulatorState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if payload_has_images(&payload) {
+        return vision_unsupported_response().into_response();
+    }
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     state.chat_requests.fetch_add(1, Ordering::Relaxed);
     state
@@ -997,6 +1049,7 @@ async fn handle_v1_chat_completions(
         "st_context": ctx,
         "float_count": 0
     }))
+    .into_response()
 }
 
 async fn handle_context_status(State(state): State<Arc<OllamaEmulatorState>>) -> impl IntoResponse {
@@ -1241,5 +1294,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn image_detection_respects_text_and_empty_lists() {
+        assert!(!payload_has_images(
+            &json!({"prompt": "image_url", "images": []})
+        ));
+        assert!(!payload_has_images(&json!({
+            "messages": [{"images": [], "content": [{"type": "text", "text": "image"}]}]
+        })));
+        for kind in ["image_url", "image", "input_image"] {
+            assert!(payload_has_images(&json!({"messages": [
+                {"role": "user", "content": "text first"},
+                {"role": "user", "content": [{"type": "text"}, {"type": kind}]}
+            ]})));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ollama_emulator_rejects_images_with_501() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = Arc::new(OllamaEmulatorState::new(
+            fixture.path().to_owned(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        ));
+        let app = build_ollama_emulator_router(state);
+
+        let cases = [
+            (
+                "/api/chat",
+                json!({
+                    "model": "qwen3.8:27b",
+                    "messages": [{"role": "user", "content": "describe", "images": ["AAAA"]}],
+                    "stream": false
+                }),
+            ),
+            (
+                "/api/generate",
+                json!({
+                    "model": "qwen3.8:27b",
+                    "prompt": "describe",
+                    "images": ["AAAA"],
+                    "stream": false
+                }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "qwen3.8:27b",
+                    "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]}]
+                }),
+            ),
+        ];
+
+        for (uri, body) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "uri={uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(count_floating_point_literals_in_text(&text), 0);
+            assert!(!text.contains("Smart-Tree Sovereign Context Synthesis"));
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["vision_supported"], false);
+            assert_eq!(parsed["float_count"], 0);
+        }
     }
 }

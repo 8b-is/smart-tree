@@ -731,8 +731,8 @@ impl<const N: usize> StackBitMatrix<N> {
         let valid_mask = StackBitSet::<N>::full(self.num_vertices);
         let mut comp_rows = Vec::with_capacity(self.num_vertices);
 
-        for u in 0..self.num_vertices {
-            let mut inv = valid_mask.diff(&self.rows[u]);
+        for (u, row) in self.rows[..self.num_vertices].iter().enumerate() {
+            let mut inv = valid_mask.diff(row);
             inv.remove(u);
             comp_rows.push(inv);
         }

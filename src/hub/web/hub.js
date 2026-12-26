@@ -16,9 +16,20 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
 const konami = ['ArrowUp','ArrowUp','ArrowDown','ArrowDown','ArrowLeft','ArrowRight','ArrowLeft','ArrowRight','b','a']; let konamiIndex = 0;
 document.addEventListener('keydown', event => { if (/INPUT|TEXTAREA|SELECT/.test(event.target.tagName)) return; if (event.key === konami[konamiIndex]) { konamiIndex++; if (konamiIndex === konami.length) { document.documentElement.classList.toggle('cyberpunk'); toast('A little i1.is energy.'); konamiIndex = 0; } } else konamiIndex = 0; });
 
-async function api(url, options = {}) {
+async function api(url, options = {}, remaining = 60) {
   const response = await fetch(url, { ...options, headers: { ...(options.body ? {'Content-Type': 'application/json'} : {}), ...options.headers } });
   const data = await response.json().catch(() => ({ error: 'The hub returned an unreadable response.' }));
+  // Retry just the two startup reads. Never replay a form, admin change or search.
+  if (remaining > 0 && response.status === 503 && data.status === 'starting' &&
+      !options.method && !options.body &&
+      (url === '/api/v1/stats' || url.startsWith('/api/v1/repositories?'))) {
+    const grid = $('#repositories');
+    if (grid && !grid.querySelector('.repo-card')) {
+      grid.replaceChildren(node('p', 'The archive is reopening. Public project search is available above.', 'empty'));
+    }
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    return api(url, options, remaining - 1);
+  }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
 }
@@ -60,7 +71,10 @@ function showRepository(repo) {
   if (repo.recall_opt_in && repo.status === 'ready') { const recallButton = node('button', 'Search this repository', 'primary'); recallButton.addEventListener('click', () => { $('#repo-dialog').close(); $('#search').dataset.repository = repo.id; $('#search').placeholder = `Search ${repo.name}`; $('#search').focus(); window.scrollTo({top:0, behavior:'smooth'}); }); details.append(recallButton); }
   $('#repo-dialog').showModal();
 }
+let statsBusy = false;
 async function loadStats() {
+  if (statsBusy) return;
+  statsBusy = true;
   try {
     const data = await api('/api/v1/stats');
     $('#repo-count').textContent = number(data.repositories); $('#passage-count').textContent = number(data.indexed_passages);
@@ -70,6 +84,7 @@ async function loadStats() {
     for (const collection of data.collections) select.add(new Option(`${collection.name} (${number(collection.repositories)})`, collection.name));
     select.value = current;
   } catch { $('#connection').textContent = 'The hub is temporarily unavailable'; $('#status-dot').classList.remove('online'); }
+  finally { statsBusy = false; }
 }
 async function submitSearch(event) {
   event?.preventDefault(); const input = $('#search'); const query = input.value.trim(); if (!query) { input.focus(); return; }

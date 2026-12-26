@@ -840,8 +840,8 @@ impl LoudsSmartTree {
         let word_idx = clamped >> 6;
         let bit_idx = clamped & 63;
         let mut total = 0u32;
-        for w in 0..word_idx {
-            total += crate::felix_asm::felix_popcnt_u64(self.louds_bits[w]);
+        for &word in &self.louds_bits[..word_idx] {
+            total += crate::felix_asm::felix_popcnt_u64(word);
         }
         let mask = if bit_idx == 63 {
             u64::MAX
@@ -887,8 +887,8 @@ impl LoudsSmartTree {
             return 0;
         }
         let mut deg = 0usize;
-        for candidate in 1..self.node_count {
-            if (self.parent_idx[candidate] as usize) == node_idx {
+        for &parent in &self.parent_idx[1..self.node_count] {
+            if (parent as usize) == node_idx {
                 deg += 1;
             }
         }
