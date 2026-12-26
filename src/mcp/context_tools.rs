@@ -997,10 +997,9 @@ pub async fn get_co_engagement_heatmap(
         let mut visual = String::from("\n🕐 Temporal Co-Engagement Heatmap\n");
         visual.push_str("   Mon Tue Wed Thu Fri Sat Sun\n");
 
-        for hour in 0..24 {
+        for (hour, row) in heatmap.time_slots.iter().take(24).enumerate() {
             visual.push_str(&format!("{:02} ", hour));
-            for day in 0..7 {
-                let intensity = heatmap.time_slots[hour][day];
+            for &intensity in row.iter().take(7) {
                 let block = match intensity {
                     i if i >= 0.8 => "🟥",
                     i if i >= 0.6 => "🟧",

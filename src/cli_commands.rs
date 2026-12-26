@@ -1993,7 +1993,7 @@ fn scan_directory_for_threats_with_cache(
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             // Skip Smart Tree internal caches (.st, .mem8) and heavy caches (.cache, .cargo, .local, .git)
-            if e.file_type().is_dir()
+            !(e.file_type().is_dir()
                 && matches!(
                     name.as_ref(),
                     ".st"
@@ -2004,11 +2004,7 @@ fn scan_directory_for_threats_with_cache(
                         | ".git"
                         | "node_modules"
                         | "target"
-                )
-            {
-                return false;
-            }
-            true
+                ))
         })
         .filter_map(|e| e.ok())
     {

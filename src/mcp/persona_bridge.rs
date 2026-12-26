@@ -83,9 +83,7 @@ pub const fn binary_gcd_u64(mut a: u64, mut b: u64) -> u64 {
     loop {
         b >>= b.trailing_zeros();
         if a > b {
-            let tmp = a;
-            a = b;
-            b = tmp;
+            std::mem::swap(&mut a, &mut b);
         }
         b -= a;
         if b == 0 {

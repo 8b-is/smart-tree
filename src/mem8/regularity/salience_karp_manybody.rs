@@ -330,8 +330,8 @@ fn compute_karp_certificate(
         }
         let start = graph.row_ptr[u] as usize;
         let end = graph.row_ptr[u + 1] as usize;
-        for idx in start..end {
-            let v = graph.col_idx[idx] as usize;
+        for &neighbor in &graph.col_idx[start..end] {
+            let v = neighbor as usize;
             if u != v && v < n && !matched[v] {
                 matched[u] = true;
                 matched[v] = true;
