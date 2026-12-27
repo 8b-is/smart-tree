@@ -793,7 +793,7 @@ mod tests {
         }
         // Self-similarity is high and bounded by Q15_ONE
         let self_sim = code.similarity_q15(&code);
-        assert!(self_sim >= 28_000 && self_sim <= Q15_ONE);
+        assert!((28_000..=Q15_ONE).contains(&self_sim));
     }
 
     #[test]

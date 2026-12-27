@@ -1298,39 +1298,6 @@ impl SymbolCommand {
     }
 }
 
-#[cfg(test)]
-mod symbol_cli_tests {
-    use super::*;
-
-    #[test]
-    fn parses_native_lookup_and_outline_without_losing_the_project_path() {
-        let cli = Cli::try_parse_from([
-            "st",
-            "symbol",
-            "sym",
-            "greet",
-            "--path",
-            "project",
-            "--no-source",
-        ])
-        .unwrap();
-        let Some(Cmd::Symbol(command)) = cli.cmd else {
-            panic!("expected symbol command")
-        };
-        assert_eq!(
-            command.parameters(),
-            serde_json::json!({"operation":"sym", "name":"greet", "file":"greet", "path":"project", "include_source":false})
-        );
-        let cli = Cli::try_parse_from(["st", "crab", "outline", "src/main.rs"]).unwrap();
-        let Some(Cmd::Symbol(command)) = cli.cmd else {
-            panic!("expected crab alias")
-        };
-        assert_eq!(command.parameters()["file"], "src/main.rs");
-        assert_eq!(command.parameters()["path"], ".");
-        assert!(Cli::try_parse_from(["st", "symbol", "not-an-operation"]).is_err());
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Service {
     /// Install the smart-tree daemon as a system service
@@ -1605,4 +1572,37 @@ pub enum LogLevel {
     Debug,
     /// Ultra-detailed execution trace
     Trace,
+}
+
+#[cfg(test)]
+mod symbol_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_native_lookup_and_outline_without_losing_the_project_path() {
+        let cli = Cli::try_parse_from([
+            "st",
+            "symbol",
+            "sym",
+            "greet",
+            "--path",
+            "project",
+            "--no-source",
+        ])
+        .unwrap();
+        let Some(Cmd::Symbol(command)) = cli.cmd else {
+            panic!("expected symbol command")
+        };
+        assert_eq!(
+            command.parameters(),
+            serde_json::json!({"operation":"sym", "name":"greet", "file":"greet", "path":"project", "include_source":false})
+        );
+        let cli = Cli::try_parse_from(["st", "crab", "outline", "src/main.rs"]).unwrap();
+        let Some(Cmd::Symbol(command)) = cli.cmd else {
+            panic!("expected crab alias")
+        };
+        assert_eq!(command.parameters()["file"], "src/main.rs");
+        assert_eq!(command.parameters()["path"], ".");
+        assert!(Cli::try_parse_from(["st", "symbol", "not-an-operation"]).is_err());
+    }
 }
