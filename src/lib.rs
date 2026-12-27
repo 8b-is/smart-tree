@@ -60,7 +60,8 @@ pub mod smart; // 🧠 Smart Tools - Context-aware AI collaboration features wit
 pub mod terminal; // 🚀 Smart Tree Terminal Interface - Your coding companion that anticipates your needs!
 pub mod ternary_deck; // Executable 5-card ternary verification deck
 pub mod tokenizer; // Smart tokenization for semantic pattern recognition
-                   // pub mod tree_sitter_quantum; // Removed: requires crabcc/tree-sitter dependencies
+pub mod triad_chat; // Offline chat with PQTRN Triad via pqtrn-sleep chat-v2
+                    // pub mod tree_sitter_quantum; // Removed: requires crabcc/tree-sitter dependencies
 pub mod bui; // Blender UI (BUI) integration
 pub mod dag_scheduler;
 pub mod ultra_zeno; // UltraZeno M1-M2-M3 Information Bottleneck & System 1/2 Cognitive Engine

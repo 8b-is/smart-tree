@@ -103,6 +103,106 @@ pub struct Cli {
     #[arg(long, exclusive = true, help_heading = "Interactive Modes")]
     pub terminal: bool,
 
+    /// Chat with the local PQTRN Triad or Gem helper. Select it via PQTRN_SLEEP_BIN,
+    /// or install pqtrn-sleep on PATH, in ~/.local/bin or in ~/.cargo/bin.
+    #[arg(long, group = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_chat: bool,
+
+    /// Ask one question and exit. The prompt is passed as a local command-line argument.
+    #[arg(
+        long,
+        value_name = "PROMPT",
+        group = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_once: Option<String>,
+
+    /// List the Triad and Gem checkpoints in ~/.cache/pqtrn-triad-models
+    /// (size, format and shape from each file's header; `*` marks the default)
+    #[arg(
+        long,
+        conflicts_with_all = ["triad_chat", "triad_once"],
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_list: bool,
+
+    /// Use this checkpoint. By default, prefer Gem over Triad in ~/.cache/pqtrn-triad-models.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_model: Option<std::path::PathBuf>,
+
+    /// Who the Triad model answers as
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        default_value = "ASSISTANT",
+        value_name = "SPEAKER",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_speaker: crate::triad_chat::TriadSpeaker,
+
+    /// Share a directory outline with the local helper. Includes the directory name,
+    /// Git branch, Cargo package name and description, visible entry names and sizes.
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_context: bool,
+
+    /// Use indexes in ~/.cache/pqtrn-triad, newest gem-vNN.pqwk first,
+    /// then simplewiki.pqwk or enwik8.pqwk. Choose other locations with --triad-wiki-file.
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_wiki: bool,
+
+    /// Offline reference index (.pqwk) to use; turns retrieval on by itself
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_wiki_file: Option<std::path::PathBuf>,
+
+    /// Share eligible memory text from ~/.st/memories.m8 with the local helper via a temporary index.
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_memory: bool,
+
+    /// Share memory text from this .m8 file or pass this .pqwk index directly to the local helper.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_memory_file: Option<std::path::PathBuf>,
+
+    /// Working KV context window in tokens (1..=4096; defaults to 2048 for ChatML Gem models
+    /// via runtime integer RoPE extension without retraining)
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_ctx: Option<usize>,
+
+    /// Attach the PQWV01 temporal-spatial wave memory (~/.cache/pqtrn-triad/experience.pqwv)
+    /// with salience-based forgetting and cross-domain wave interference
+    #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
+    pub triad_wave: bool,
+
+    /// Explicit PQWV01 temporal-spatial wave memory file (.pqwv); turns wave recall on
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "triad_mode",
+        help_heading = "Interactive Modes"
+    )]
+    pub triad_wave_file: Option<std::path::PathBuf>,
+
     /// Launch the PTY web dashboard (browser terminal + file browser).
     /// Separate port so it never collides with the HTTP daemon (28428).
     #[arg(
@@ -1199,39 +1299,6 @@ impl SymbolCommand {
     }
 }
 
-#[cfg(test)]
-mod symbol_cli_tests {
-    use super::*;
-
-    #[test]
-    fn parses_native_lookup_and_outline_without_losing_the_project_path() {
-        let cli = Cli::try_parse_from([
-            "st",
-            "symbol",
-            "sym",
-            "greet",
-            "--path",
-            "project",
-            "--no-source",
-        ])
-        .unwrap();
-        let Some(Cmd::Symbol(command)) = cli.cmd else {
-            panic!("expected symbol command")
-        };
-        assert_eq!(
-            command.parameters(),
-            serde_json::json!({"operation":"sym", "name":"greet", "file":"greet", "path":"project", "include_source":false})
-        );
-        let cli = Cli::try_parse_from(["st", "crab", "outline", "src/main.rs"]).unwrap();
-        let Some(Cmd::Symbol(command)) = cli.cmd else {
-            panic!("expected crab alias")
-        };
-        assert_eq!(command.parameters()["file"], "src/main.rs");
-        assert_eq!(command.parameters()["path"], ".");
-        assert!(Cli::try_parse_from(["st", "symbol", "not-an-operation"]).is_err());
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Service {
     /// Install the smart-tree daemon as a system service
@@ -1506,4 +1573,37 @@ pub enum LogLevel {
     Debug,
     /// Ultra-detailed execution trace
     Trace,
+}
+
+#[cfg(test)]
+mod symbol_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_native_lookup_and_outline_without_losing_the_project_path() {
+        let cli = Cli::try_parse_from([
+            "st",
+            "symbol",
+            "sym",
+            "greet",
+            "--path",
+            "project",
+            "--no-source",
+        ])
+        .unwrap();
+        let Some(Cmd::Symbol(command)) = cli.cmd else {
+            panic!("expected symbol command")
+        };
+        assert_eq!(
+            command.parameters(),
+            serde_json::json!({"operation":"sym", "name":"greet", "file":"greet", "path":"project", "include_source":false})
+        );
+        let cli = Cli::try_parse_from(["st", "crab", "outline", "src/main.rs"]).unwrap();
+        let Some(Cmd::Symbol(command)) = cli.cmd else {
+            panic!("expected crab alias")
+        };
+        assert_eq!(command.parameters()["file"], "src/main.rs");
+        assert_eq!(command.parameters()["path"], ".");
+        assert!(Cli::try_parse_from(["st", "symbol", "not-an-operation"]).is_err());
+    }
 }
