@@ -107,7 +107,7 @@ pub struct Cli {
     #[arg(long, group = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_chat: bool,
 
-    /// Ask the offline Triad model one question, print the reply and exit
+    /// Ask one question and exit. The prompt is passed as a local command-line argument.
     #[arg(
         long,
         value_name = "PROMPT",
@@ -146,9 +146,8 @@ pub struct Cli {
     )]
     pub triad_speaker: crate::triad_chat::TriadSpeaker,
 
-    /// Give the Triad model a short outline of the target directory
-    /// (names, sizes and the Cargo package name/description; hidden, env and
-    /// secret-looking files are left out)
+    /// Share a directory outline with the local helper. Includes the directory name,
+    /// Git branch, Cargo package name and description, visible entry names and sizes.
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
@@ -166,12 +165,11 @@ pub struct Cli {
     )]
     pub triad_wiki_file: Option<std::path::PathBuf>,
 
-    /// Attach Smart Tree's MEM|8 wave memories (~/.st/memories.m8) as associative per-turn
-    /// recall without bloating the working KV context window
+    /// Share eligible memory text from ~/.st/memories.m8 with the local helper via a temporary index.
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_memory: bool,
 
-    /// Explicit memory store (.m8 bank or .pqwk memory index) for associative per-turn recall
+    /// Share memory text from this .m8 file or pass this .pqwk index directly to the local helper.
     #[arg(
         long,
         value_name = "PATH",

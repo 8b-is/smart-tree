@@ -54,14 +54,6 @@ async fn main() -> Result<()> {
         return st::completions::handle_dynamic_completion(args);
     }
 
-    // Ensure global gitignore (~/.config/git/ignore) always ignores .m8 and .mrm8 files
-    st::m8_consciousness::ensure_global_git_ignore();
-
-    // Fast-path cheatsheet & completion script generation
-    if cli.cheet {
-        return st::cli_commands::handle_cheet_command();
-    }
-
     // List the Triad and Gem checkpoints on disk. Reads file headers only.
     if cli.triad_list {
         if let Err(e) = st::triad_chat::list() {
@@ -96,6 +88,14 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+
+    // Ensure global gitignore (~/.config/git/ignore) always ignores .m8 and .mrm8 files
+    st::m8_consciousness::ensure_global_git_ignore();
+
+    // Fast-path cheatsheet & completion script generation
+    if cli.cheet {
+        return st::cli_commands::handle_cheet_command();
     }
 
     if let Some(shell) = cli.completions {

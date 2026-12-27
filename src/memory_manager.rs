@@ -1639,7 +1639,8 @@ impl MemoryManager {
     }
 
     /// Load from binary .m8 format (supports v2 tight Zlib `M8MEM\x02`, v3 tokenized `M8MEM\x03`, and legacy `M8MEM\x01`)
-    fn load_m8(path: &Path) -> Result<MemoryBank> {
+    /// Read one snapshot without creating a lock file or triggering writer recovery.
+    pub(crate) fn load_m8(path: &Path) -> Result<MemoryBank> {
         use flate2::read::ZlibDecoder;
         use std::io::Cursor;
         use std::io::Read;

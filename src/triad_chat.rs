@@ -574,15 +574,19 @@ fn package_line(dir: &Path) -> Option<String> {
 
 /// A short plain-text summary of `dir` for the model: its name, git branch, Cargo package
 /// name and description, and its largest directories and files by name and size. The
-/// only file content read is the `[package]` name and description of `Cargo.toml`;
-/// hidden and secret-looking entries are left out, and symbolic links are not followed.
+/// only project metadata read is the Git branch and Cargo package name and description.
+/// Hidden and secret-looking entries and linked project files are left out.
 /// The result is at most [`CONTEXT_MAX_BYTES`] bytes.
 pub fn build_context(dir: &Path) -> String {
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    try_build_context(dir).unwrap_or_else(|_| "Directory unavailable\n".into())
+}
+
+fn try_build_context(dir: &Path) -> std::io::Result<String> {
+    let dir = dir.canonicalize()?;
     let name = (dir.file_name().and_then(printable_name)).unwrap_or_else(|| "directory".into());
     let mut dirs: Vec<(String, u64)> = Vec::new();
     let mut files: Vec<(String, u64)> = Vec::new();
-    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(&dir)?.flatten() {
         let Some(entry_name) = printable_name(&entry.file_name()) else {
             continue;
         };
@@ -604,7 +608,7 @@ pub fn build_context(dir: &Path) -> String {
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut lines = vec![
-        "Smart Tree context (outline only, no file contents)".to_string(),
+        "Smart Tree context (directory outline and project metadata)".to_string(),
         format!("Directory: {name}"),
     ];
     lines.extend(git_branch(&dir).map(|b| format!("Git branch: {b}")));
@@ -639,7 +643,7 @@ pub fn build_context(dir: &Path) -> String {
         out.push_str(&line);
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// A private temp file that is deleted when this value is dropped.
@@ -771,7 +775,7 @@ fn sanitize_pqwk_field(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Encode `(title, body)` records into a verified `PQWK01` payload (zero floats, CRC32).
-fn encode_pqwk(records: &[(String, String)]) -> (Vec<u8>, usize) {
+fn encode_pqwk(records: impl IntoIterator<Item = (String, String)>) -> (Vec<u8>, usize) {
     const MAGIC: &[u8; 8] = b"PQWK01\0\0";
     const VERSION: u32 = 1;
     const CAP: usize = 16 << 20;
@@ -781,8 +785,8 @@ fn encode_pqwk(records: &[(String, String)]) -> (Vec<u8>, usize) {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     let mut count = 0u32;
     for (raw_title, raw_body) in records {
-        let title = sanitize_pqwk_field(raw_title, 256);
-        let body = sanitize_pqwk_field(raw_body, 480);
+        let title = sanitize_pqwk_field(&raw_title, 256);
+        let body = sanitize_pqwk_field(&raw_body, 480);
         if title.is_empty() || body.len() < 60 {
             continue;
         }
@@ -821,10 +825,14 @@ fn write_private_pqwk(dir: &Path, bytes: &[u8]) -> Result<ContextFile> {
 /// Convert Smart Tree's own `.m8` memory bank into an owner-only `PQWK01` memory deck
 /// using the owning [`crate::memory_manager::MemoryManager`] reader.
 pub fn build_m8_memory_deck_in(bank_path: &Path, temp_dir: &Path) -> Result<Option<MemoryDeck>> {
-    let mgr = crate::memory_manager::MemoryManager::with_bank_path(bank_path.to_path_buf())
+    // Writers publish complete banks by atomic rename. Recall needs one read-only
+    // snapshot, without the writer's zero-length quarantine or lock side effects.
+    let bank = crate::memory_manager::MemoryManager::load_m8(bank_path)
         .with_context(|| format!("cannot read MEM|8 bank {}", bank_path.display()))?;
-    let mut records = Vec::new();
-    for mem in mgr.memories() {
+    let records = bank.memories.into_iter().filter_map(|mem| {
+        if is_sensitive_name(&mem.origin) {
+            return None;
+        }
         let kw_joined = mem
             .keywords
             .iter()
@@ -842,14 +850,11 @@ pub fn build_m8_memory_deck_in(bank_path: &Path, temp_dir: &Path) -> Result<Opti
         let body = if mem.context.len() < 60 {
             format!("[{}] {} — {}", mem.anchor_type, kw_joined, mem.context)
         } else {
-            mem.context.clone()
+            mem.context
         };
-        if is_sensitive_name(&mem.origin) {
-            continue;
-        }
-        records.push((title, body));
-    }
-    let (bytes, count) = encode_pqwk(&records);
+        Some((title, body))
+    });
+    let (bytes, count) = encode_pqwk(records);
     if count == 0 {
         return Ok(None);
     }
@@ -908,7 +913,9 @@ pub fn prepare_memory(
             temp_guard: None,
         }));
     }
-    build_m8_memory_deck_in(&target, temp_dir)
+    let deck = build_m8_memory_deck_in(&target, temp_dir)?
+        .context("No eligible MEM|8 entries. Choose another bank or omit memory recall.")?;
+    Ok(Some(deck))
 }
 
 // --- launch ------------------------------------------------------------------------------
@@ -1404,7 +1411,9 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
 
     let context = match &options.context_dir {
         Some(dir) => {
-            let text = build_context(dir);
+            let text = try_build_context(dir).with_context(|| {
+                format!("cannot read directory for --triad-context: {}", dir.display())
+            })?;
             Some((text.len(), ContextFile::create_in(&temp_dir, &text)?))
         }
         None => None,
@@ -2698,6 +2707,33 @@ description = "nor this"
             b.contains("wiki     gem-v03.pqwk → simplewiki.pqwk (chained offline indexes)"),
             "{b}"
         );
+    }
+
+    #[test]
+    fn a_missing_project_does_not_produce_an_empty_directory_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert!(try_build_context(&missing).is_err());
+        assert_eq!(build_context(&missing), "Directory unavailable\n");
+        assert!(try_build_context(dir.path()).unwrap().contains("0 files"));
+    }
+
+    #[test]
+    fn requested_recall_does_not_repair_or_silently_skip_a_bank() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.m8");
+        let mut empty = b"M8MEM\x01".to_vec();
+        empty.extend([0; 16]); // v1 bank with no records
+        for bytes in [&[][..], empty.as_slice()] {
+            fs::write(&path, bytes).unwrap();
+            let deck = prepare_memory(dir.path(), Some(&path), false, dir.path());
+            assert!(deck.is_err(), "explicit recall must not silently disappear");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        assert!(prepare_memory(dir.path(), None, false, dir.path())
+            .unwrap()
+            .is_none());
     }
 
     #[test]
