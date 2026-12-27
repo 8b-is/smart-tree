@@ -103,7 +103,8 @@ pub struct Cli {
     #[arg(long, exclusive = true, help_heading = "Interactive Modes")]
     pub terminal: bool,
 
-    /// Chat offline with the zero-float PQTRN Triad or Gem model (runs `pqtrn-sleep chat-v2`)
+    /// Chat with the local PQTRN Triad or Gem helper. Select it via PQTRN_SLEEP_BIN,
+    /// or install pqtrn-sleep on PATH, in ~/.local/bin or in ~/.cargo/bin.
     #[arg(long, group = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_chat: bool,
 
@@ -125,7 +126,7 @@ pub struct Cli {
     )]
     pub triad_list: bool,
 
-    /// Triad or Gem checkpoint to load (default: newest in ~/.cache/pqtrn-triad-models)
+    /// Use this checkpoint. By default, prefer Gem over Triad in ~/.cache/pqtrn-triad-models.
     #[arg(
         long,
         value_name = "PATH",
@@ -151,8 +152,8 @@ pub struct Cli {
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_context: bool,
 
-    /// Let the Triad or Gem model look things up in chained offline reference indexes
-    /// (newest gem-vNN.pqwk followed by simplewiki.pqwk or enwik8.pqwk)
+    /// Use indexes in ~/.cache/pqtrn-triad, newest gem-vNN.pqwk first,
+    /// then simplewiki.pqwk or enwik8.pqwk. Choose other locations with --triad-wiki-file.
     #[arg(long, requires = "triad_mode", help_heading = "Interactive Modes")]
     pub triad_wiki: bool,
 

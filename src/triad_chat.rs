@@ -36,16 +36,11 @@ const TRIAD_PREFIX: &str = "triad-v";
 pub const MODEL_DIR: &str = ".cache/pqtrn-triad-models";
 pub const BIN_NAME: &str = "pqtrn-sleep";
 pub const BIN_ENV: &str = "PQTRN_SLEEP_BIN";
-const BIN_HOME_FALLBACKS: [&str; 2] = [
-    ".local/bin/pqtrn-sleep",
-    "source/8t-is/.worktree-codex-pqtrn-triad-train/target/release/pqtrn-sleep",
-];
-/// The offline Wikipedia / world index names `--triad-wiki` looks for under `$HOME` first.
+const BIN_HOME_FALLBACKS: [&str; 2] = [".local/bin/pqtrn-sleep", ".cargo/bin/pqtrn-sleep"];
+/// World indexes discovered in the local PQTRN cache on explicit request.
 pub const WIKI_FILE_NAME: &str = "enwik8.pqwk";
 pub const SIMPLE_WIKI_FILE_NAME: &str = "simplewiki.pqwk";
 pub const WIKI_HOME_DIR: &str = ".cache/pqtrn-triad";
-pub const WIKI_SYSTEM_PATH: &str = "/data/corpus/enwik8.pqwk";
-pub const SIMPLE_WIKI_SYSTEM_PATH: &str = "/data/corpus/simplewiki.pqwk";
 pub const MEMORY_M8_REL: &str = ".st/memories.m8";
 pub const WAVE_FILE_NAME: &str = "experience.pqwv";
 /// Default runtime KV window for ChatML checkpoints (`flags == 2`) via integer RoPE extension.
@@ -194,65 +189,30 @@ fn parse_versioned_wiki<'a>(name: &'a str, prefix: &str) -> Option<(u64, &'a str
     Some((number.parse().ok()?, revision))
 }
 
-/// Highest versioned `gem-vNN.pqwk` under `~/.cache/pqtrn-triad/` or
-/// `~/.cache/gem-vNN-corpus/`. Within the same version, `~/.cache/pqtrn-triad/` wins.
+/// Discover versioned Gem indexes only inside the documented PQTRN cache.
 fn newest_versioned_wiki(home: &Path) -> Option<PathBuf> {
-    let mut best: Option<((u64, String), u8, PathBuf)> = None;
-    let mut consider = |path: PathBuf, priority: u8| {
-        if !path.is_file() {
-            return;
-        }
-        let Some((number, revision)) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| parse_versioned_wiki(n, GEM_PREFIX))
-        else {
-            return;
-        };
-        let version = (number, revision.to_string());
-        let better = match &best {
-            None => true,
-            Some((v, p, _)) => version > *v || (version == *v && priority < *p),
-        };
-        if better {
-            best = Some((version, priority, path));
-        }
-    };
-    let triad_dir = home.join(WIKI_HOME_DIR);
-    if let Ok(entries) = fs::read_dir(&triad_dir) {
-        for entry in entries.flatten() {
-            consider(entry.path(), 0);
-        }
-    }
-    let cache_dir = home.join(".cache");
-    if let Ok(entries) = fs::read_dir(&cache_dir) {
-        for entry in entries.flatten() {
-            let dir_name = entry.file_name();
-            let Some(name) = dir_name.to_str() else {
-                continue;
-            };
-            let Some(stem) = name.strip_suffix("-corpus") else {
-                continue;
-            };
-            if !stem.starts_with(GEM_PREFIX) {
-                continue;
-            }
-            consider(entry.path().join(format!("{stem}.pqwk")), 1);
-        }
-    }
-    best.map(|(_, _, path)| path)
+    fs::read_dir(home.join(WIKI_HOME_DIR))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (version, rev) = parse_versioned_wiki(name.to_str()?, GEM_PREFIX)?;
+            let path = entry.path();
+            path.is_file().then(|| (version, rev.to_owned(), path))
+        })
+        .max()
+        .map(|(_, _, path)| path)
 }
 
-/// Where `--triad-wiki` looks for the index, in order: newest `gem-vNN.pqwk` under
-/// `$HOME/.cache/pqtrn-triad` (or `$HOME/.cache/gem-vNN-corpus`), then `enwik8.pqwk`
-/// under `$HOME/.cache/pqtrn-triad`, then `/data/corpus/enwik8.pqwk`.
+/// Automatic reference choices, with a versioned Gem index before world indexes.
 pub fn wiki_candidates(home: &Path) -> Vec<PathBuf> {
+    let dir = home.join(WIKI_HOME_DIR);
     let mut out = Vec::with_capacity(3);
     if let Some(gem_wiki) = newest_versioned_wiki(home) {
         out.push(gem_wiki);
     }
-    out.push(home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME));
-    out.push(PathBuf::from(WIKI_SYSTEM_PATH));
+    out.push(dir.join(SIMPLE_WIKI_FILE_NAME));
+    out.push(dir.join(WIKI_FILE_NAME));
     out
 }
 
@@ -281,7 +241,9 @@ pub fn find_wiki(
     }
     let looked: Vec<String> = (candidates.iter().map(|p| p.display().to_string())).collect();
     let target = candidates
-        .first()
+        .iter()
+        .find(|p| p.ends_with(WIKI_FILE_NAME))
+        .or_else(|| candidates.first())
         .map_or_else(|| WIKI_FILE_NAME.to_string(), |p| p.display().to_string());
     bail!(
         "No offline Wikipedia index found for --triad-wiki.\n  Looked for, in order: {}\n  Build one from the Hutter Prize enwik8 file with `{BIN_NAME} build-wiki-index` (see `{BIN_NAME} build-wiki-index --help` for its arguments) and save it as {target},\n  or point at an existing index with --triad-wiki-file <PATH>.",
@@ -291,46 +253,32 @@ pub fn find_wiki(
 
 /// Ordered list of offline reference indexes to chain for `--triad-wiki`:
 /// 1. Explicit `--triad-wiki-file <PATH>` alone when specified.
-/// 2. Otherwise when `enabled`: newest `gem-vNN.pqwk` (8b-is / Flyxion / g8t.is) followed by
+/// 2. Otherwise, when enabled, the newest versioned Gem index followed by
 ///    a world Wikipedia index (`simplewiki.pqwk` preferred, else `enwik8.pqwk`).
 pub fn find_wiki_chain(
     home: &Path,
     override_path: Option<&Path>,
     enabled: bool,
 ) -> Result<Vec<PathBuf>> {
-    if let Some(path) = override_path {
+    if override_path.is_some() || !enabled {
+        return Ok(find_wiki(&[], override_path, enabled)?
+            .into_iter()
+            .collect());
+    }
+    let candidates = wiki_candidates(home);
+    let mut chain = Vec::with_capacity(2);
+    for path in &candidates {
         if path.is_file() {
-            return Ok(vec![path.to_path_buf()]);
-        }
-        bail!(
-            "Wikipedia index not found: {} is not a regular file (from --triad-wiki-file)",
-            path.display()
-        );
-    }
-    if !enabled {
-        return Ok(Vec::new());
-    }
-    let mut chain = Vec::new();
-    if let Some(gem_wiki) = newest_versioned_wiki(home) {
-        chain.push(gem_wiki);
-    }
-    let world_candidates = [
-        home.join(WIKI_HOME_DIR).join(SIMPLE_WIKI_FILE_NAME),
-        PathBuf::from(SIMPLE_WIKI_SYSTEM_PATH),
-        home.join(WIKI_HOME_DIR).join(WIKI_FILE_NAME),
-        PathBuf::from(WIKI_SYSTEM_PATH),
-    ];
-    if let Some(world) = world_candidates.iter().find(|p| p.is_file()) {
-        if !chain.iter().any(|existing| existing == world) {
-            chain.push(world.clone());
+            chain.push(path.clone());
+            if path.ends_with(SIMPLE_WIKI_FILE_NAME) || path.ends_with(WIKI_FILE_NAME) {
+                break;
+            }
         }
     }
-    if !chain.is_empty() {
-        return Ok(chain);
+    if chain.is_empty() {
+        return Ok(find_wiki(&candidates, None, true)?.into_iter().collect());
     }
-    let fallback = wiki_candidates(home);
-    find_wiki(&fallback, None, true)?;
-    Ok(Vec::new())
+    Ok(chain)
 }
 
 /// Locate the PQWV01 temporal-spatial wave memory file (`--triad-wave-file` or
@@ -412,7 +360,8 @@ pub fn find_binary(
     if let Some(given) = env_override.filter(|v| !v.is_empty()) {
         let path = PathBuf::from(given);
         if is_executable(&path) {
-            return Ok(path);
+            // Command::new searches PATH for bare names, even after validation.
+            return std::path::absolute(path).context("cannot resolve PQTRN_SLEEP_BIN");
         }
         bail!(
             "{BIN_ENV} points at {}, which is not an executable file.",
@@ -1412,7 +1361,10 @@ pub fn run(options: &TriadOptions) -> Result<i32> {
     let context = match &options.context_dir {
         Some(dir) => {
             let text = try_build_context(dir).with_context(|| {
-                format!("cannot read directory for --triad-context: {}", dir.display())
+                format!(
+                    "cannot read directory for --triad-context: {}",
+                    dir.display()
+                )
             })?;
             Some((text.len(), ContextFile::create_in(&temp_dir, &text)?))
         }
@@ -2100,10 +2052,10 @@ description = "nor this"
         let err = find(None).unwrap_err().to_string();
         assert!(err.contains(BIN_ENV) && err.contains("PATH"), "{err}");
 
-        let codex = home.join(BIN_HOME_FALLBACKS[1]);
-        touch(&codex, true);
-        assert_eq!(find(None).unwrap(), codex);
-        let local = home.join(BIN_HOME_FALLBACKS[0]);
+        let cargo = home.join(".cargo/bin/pqtrn-sleep");
+        touch(&cargo, true);
+        assert_eq!(find(None).unwrap(), cargo);
+        let local = home.join(".local/bin/pqtrn-sleep");
         touch(&local, true);
         assert_eq!(find(None).unwrap(), local);
 
@@ -2378,24 +2330,29 @@ description = "nor this"
     }
 
     #[test]
-    fn the_wiki_index_is_found_under_home_first_then_the_system_path() {
+    fn automatic_wiki_indexes_stay_in_the_user_cache() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let places = wiki_candidates(&home);
         assert_eq!(
             places,
             vec![
+                home.join(".cache/pqtrn-triad/simplewiki.pqwk"),
                 home.join(".cache/pqtrn-triad/enwik8.pqwk"),
-                PathBuf::from("/data/corpus/enwik8.pqwk"),
             ]
         );
         let in_home = places[0].clone();
 
-        // The same order, with a stand-in for the system path.
-        let shared = root.path().join("data/corpus/enwik8.pqwk");
+        // Other locations must be explicitly supplied.
+        let shared = root.path().join("external/enwik8.pqwk");
+        touch(&shared, false);
+        assert!(find_wiki_chain(&home, None, true).is_err());
+        assert_eq!(
+            find_wiki_chain(&home, Some(&shared), false).unwrap(),
+            vec![shared.clone()]
+        );
         let places = [in_home.clone(), shared.clone()];
         assert_eq!(find_wiki(&places, None, false).unwrap(), None);
-        touch(&shared, false);
         assert_eq!(
             find_wiki(&places, None, false).unwrap(),
             None,
@@ -2439,7 +2396,7 @@ description = "nor this"
             Some(v02)
         );
 
-        // Same version in both locations prefers ~/.cache/pqtrn-triad.
+        // The sibling cache does not participate in automatic selection.
         touch(&v03_corpus, false);
         touch(&v03, false);
         assert_eq!(
@@ -2447,11 +2404,15 @@ description = "nor this"
             Some(v03.clone())
         );
 
-        // Higher version in ~/.cache/gem-vNN-corpus wins over lower version.
+        // A newer sibling index is usable only via an explicit request.
         touch(&v04_corpus, false);
         assert_eq!(
-            find_wiki(&wiki_candidates(&home), None, true).unwrap(),
-            Some(v04_corpus)
+            find_wiki_chain(&home, None, true).unwrap(),
+            vec![v03.clone(), enwik8]
+        );
+        assert_eq!(
+            find_wiki_chain(&home, Some(&v04_corpus), true).unwrap(),
+            vec![v04_corpus]
         );
 
         // Banner labels versioned gem-vNN.pqwk cleanly without purple.
@@ -2469,6 +2430,8 @@ description = "nor this"
         let places = wiki_candidates(root.path());
         let err = find_wiki(&places, None, true).unwrap_err().to_string();
         assert!(err.contains("pqtrn-sleep build-wiki-index"), "{err}");
+        let target = root.path().join(WIKI_HOME_DIR).join(WIKI_FILE_NAME);
+        assert!(err.contains(&format!("save it as {}", target.display())));
         assert!(err.contains("--triad-wiki-file"), "{err}");
         for place in &places {
             assert!(err.contains(&place.display().to_string()), "{err}");
@@ -2514,7 +2477,7 @@ description = "nor this"
             TriadSpeaker::Assistant,
             Some("--wiki /etc/passwd"),
             Some(Path::new("/run/ctx.txt")),
-            Some(Path::new("/data/corpus/enwik8.pqwk")),
+            Some(Path::new("explicit/enwik8.pqwk")),
         );
         let text: Vec<String> = (args.iter().map(|a| a.to_string_lossy().into_owned())).collect();
         assert_eq!(
@@ -2528,7 +2491,7 @@ description = "nor this"
                 "--context-file",
                 "/run/ctx.txt",
                 "--wiki",
-                "/data/corpus/enwik8.pqwk",
+                "explicit/enwik8.pqwk",
                 "--once",
                 "--wiki /etc/passwd"
             ]
